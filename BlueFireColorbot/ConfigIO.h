@@ -2,6 +2,7 @@
 
 #include <array>
 #include <string_view>
+#include "DetectionCommon.h"
 
 namespace colourbot {
 
@@ -19,6 +20,11 @@ struct ConfigData {
 	bool invertHold{};
 	bool recoilControl{};
 	bool overloadManualInputs{};
+	bool humanizer{};
+	int bezierJitter{};
+	float fittsMultiplier{};
+	int bezierUpdateRate{ 15 };
+	TargetColor targetColor{TargetColor::Purple};
 };
 
 bool LoadConfigFile(std::string_view filePath, ConfigData& data);

@@ -123,6 +123,24 @@ bool LoadConfigFile(std::string_view filePath, ConfigData& data) {
 		else if (name == "overloadManualInputs") {
 			ParseBool(value, data.overloadManualInputs);
 		}
+		else if (name == "humanizer") {
+			ParseBool(value, data.humanizer);
+		}
+		else if (name == "bezierJitter") {
+			ParseInteger(value, data.bezierJitter);
+		}
+		else if (name == "fittsMultiplier") {
+			ParseFloat(value, data.fittsMultiplier);
+		}
+		else if (name == "bezierUpdateRate") {
+			ParseInteger(value, data.bezierUpdateRate);
+		}
+		else if (name == "targetColor") {
+			int intColor = 0;
+			if (ParseInteger(value, intColor)) {
+				data.targetColor = static_cast<TargetColor>(intColor);
+			}
+		}
 	}
 
 	return true;
@@ -149,6 +167,11 @@ bool SaveConfigFile(std::string_view filePath, const ConfigData& data, int holdK
 	writeSetting("sortingCounter", data.sortingCounter);
 	writeSetting("recoilControl", static_cast<int>(data.recoilControl));
 	writeSetting("overloadManualInputs", static_cast<int>(data.overloadManualInputs));
+	writeSetting("humanizer", static_cast<int>(data.humanizer));
+	writeSetting("bezierJitter", data.bezierJitter);
+	writeSetting("fittsMultiplier", data.fittsMultiplier);
+	writeSetting("bezierUpdateRate", data.bezierUpdateRate);
+	writeSetting("targetColor", static_cast<int>(data.targetColor));
 
 	configFile << "#All keycodes can be found at https://docs.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes\n";
 	if (holdKeyIndex > 0 && holdKeyIndex < holdKeyCount && holdKeyCodes != nullptr) {

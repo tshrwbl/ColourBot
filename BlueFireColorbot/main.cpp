@@ -1,5 +1,3 @@
-//Shared at https://www.unknowncheats.me/forum/valorant/444573-perfect-valorant-colorbot.html
-
 #include "imgui_impl_win32.h"
 #include <d3d9.h>
 #include <tchar.h>
@@ -41,7 +39,7 @@ using namespace std;
 
 //#define PROCESS_NAME L"VALORANT  " 
 //#define PROCESS_NAME L"Untitled - Paint" 
-#define PROCESS_NAME L"AssaultCube" 
+#define PROCESS_NAME L"aimlab_tb" 
 
 #define DEBUGDIR L"Test"
 
@@ -78,6 +76,10 @@ constexpr double kDegToRad = kPi / 180.0;
 bool flickAim = false;
 bool recoilControl = false;
 bool overloadManualInputs = false;
+bool humanizer = false;
+int bezierJitter = 2;
+float fittsMultiplier = 150.0f;
+int bezierUpdateRate = 15;
 bool isDebugging = false;
 int flickAimTime = 20;
 int checkingRangeSingleTarget = 20;
@@ -96,6 +98,8 @@ int onTargetLockY = 50;
 int full360 = 0;//6429;	
 int holdKeyIndex = 0;
 int holdKey = VK_MENU;
+int targetColorIndex = 0;
+const char* targetColors[] = { "Purple", "Dark Red" };
 bool isHold = false;
 bool invertHold = false;
 bool testFull360 = false;
@@ -252,6 +256,11 @@ static int GetCoordsY(int delta, int total) {
 std::chrono::high_resolution_clock::time_point timerStart;
 long long timeDiff;
 
+static std::chrono::high_resolution_clock::time_point lastCallTime;
+static std::chrono::high_resolution_clock::time_point bezierStart;
+static bool bezierActive = false;
+static float bezierMT = 0.0f;
+
 static void MoveMouseFromScreenPosition(Vector2 front, int height, int width) {
 	SetIsZoomed();
 
@@ -308,30 +317,87 @@ static void MoveMouseFromScreenPosition(Vector2 front, int height, int width) {
 	}
 
 
-	if (flickAim) {
-		MoveMouse(moveX, moveY);
+	int finalX = 0, finalY = 0;
+
+	if (humanizer) {
+		auto now = std::chrono::high_resolution_clock::now();
+		long long msSinceLastCall = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastCallTime).count();
+		lastCallTime = now;
+
+		static std::chrono::high_resolution_clock::time_point lastBezierStepTime;
+		long long msSinceLastStep = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastBezierStepTime).count();
+
+		if (bezierActive && msSinceLastStep < bezierUpdateRate) {
+			return;
+		}
+		lastBezierStepTime = now;
+
+		if (msSinceLastCall > 100 || !bezierActive) {
+			bezierStart = now;
+			bezierActive = true;
+			double D = std::sqrt(moveX * moveX + moveY * moveY);
+			double W = 20.0; // Assume target width
+			bezierMT = 100.0f + fittsMultiplier * static_cast<float>(std::log2((2.0 * D) / W + 1.0));
+			if (bezierMT < 50.0f) bezierMT = 50.0f;
+		}
+
+		long long elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - bezierStart).count();
+		float t = static_cast<float>(elapsedMs) / bezierMT;
+		if (t > 1.0f) t = 1.0f;
+
+		float ease = 1.0f - std::pow(1.0f - t, 3.0f);
+		float curveIntensity = 4.0f * t * (1.0f - t);
+		
+		int perpX = -moveY;
+		int perpY = moveX;
+		float offsetScale = 0.15f * curveIntensity; 
+
+		float currentSpeed = (std::max)(0.05f, ease * speed * 2.0f);
+		
+		float bezierDeltaX = moveX * currentSpeed + (perpX * offsetScale);
+		float bezierDeltaY = moveY * currentSpeed + (perpY * offsetScale);
+
+		if (bezierJitter > 0) {
+			bezierDeltaX += (rand() % (bezierJitter * 2 + 1)) - bezierJitter;
+			bezierDeltaY += (rand() % (bezierJitter * 2 + 1)) - bezierJitter;
+		}
+
+		finalX = static_cast<int>(std::lround(bezierDeltaX));
+		finalY = static_cast<int>(std::lround(bezierDeltaY));
+		
+		if (t >= 1.0f) {
+			bezierActive = false;
+		}
+	} else {
+		finalX = flickAim ? moveX : static_cast<int>(std::lround(moveX * speed));
+		finalY = flickAim ? moveY : static_cast<int>(std::lround(moveY * speed));
+	}
+
+	if (flickAim && !humanizer) {
+		MoveMouse(finalX, finalY);
 		Sleep(flickAimTime);
 
 		trueX = onTargetLockX;
 		trueY = onTargetLockY;
 	}
 	else {
-		MoveMouse(static_cast<int>(std::lround(moveX * speed)), static_cast<int>(std::lround(moveY * speed)));
+		MoveMouse(finalX, finalY);
 	}
 }
 
 static bool RunCpuSorting(PixelBuffer data, int height, int width, int rowPitch) {
 	Vector2 target;
 	bool found = false;
+	auto colorMode = static_cast<colourbot::TargetColor>(targetColorIndex);
 	switch (currentSortingMethod) {
 	case SortingMethod::CustomPriority:
-		found = cpuDetector.CustomPriority(data, height, width, rowPitch, trueX, trueY, target);
+		found = cpuDetector.CustomPriority(data, height, width, rowPitch, trueX, trueY, colorMode, target);
 		break;
 	case SortingMethod::FirstColor:
-		found = cpuDetector.FirstColor(data, height, width, rowPitch, trueX, trueY, target);
+		found = cpuDetector.FirstColor(data, height, width, rowPitch, trueX, trueY, colorMode, target);
 		break;
 	case SortingMethod::SingleTargetPriority:
-		found = cpuDetector.SingleTargetPriority(data, height, width, rowPitch, trueX, trueY, checkingRangeSingleTarget, speed, target);
+		found = cpuDetector.SingleTargetPriority(data, height, width, rowPitch, trueX, trueY, checkingRangeSingleTarget, speed, colorMode, target);
 		break;
 	case SortingMethod::GpuFast:
 	default:
@@ -674,6 +740,7 @@ static bool ScreenGrab(bool runTargeting) {
 		params.bounds = bounds;
 		params.centerX = halfWidth;
 		params.centerY = halfHeight;
+		params.colorMode = static_cast<colourbot::TargetColor>(targetColorIndex);
 
 		Vector2 target{};
 		if (gpuDetectorDx12.Detect(params, target)) {
@@ -701,7 +768,7 @@ static bool ScreenGrab(bool runTargeting) {
 		if (runTargeting && !usedGpuDetection) {
 			if (currentSortingMethod == SortingMethod::GpuFast) {
 				Vector2 fallbackTarget{};
-				targetFound = cpuDetector.CustomPriority(data, frameHeight, frameWidth, rowPitch, trueX, trueY, fallbackTarget);
+				targetFound = cpuDetector.CustomPriority(data, frameHeight, frameWidth, rowPitch, trueX, trueY, static_cast<colourbot::TargetColor>(targetColorIndex), fallbackTarget);
 				if (targetFound) {
 					MoveMouseFromScreenPosition(fallbackTarget, frameHeight, frameWidth);
 				}
@@ -848,6 +915,10 @@ static bool ReadConfig() {
 	config.invertHold = invertHold;
 	config.recoilControl = recoilControl;
 	config.overloadManualInputs = overloadManualInputs;
+	config.humanizer = humanizer;
+	config.bezierJitter = bezierJitter;
+	config.fittsMultiplier = fittsMultiplier;
+	config.bezierUpdateRate = bezierUpdateRate;
 
 	if (!colourbot::LoadConfigFile("config.txt", config)) {
 		return false;
@@ -867,6 +938,14 @@ static bool ReadConfig() {
 	invertHold = config.invertHold;
 	recoilControl = config.recoilControl;
 	overloadManualInputs = config.overloadManualInputs;
+	humanizer = config.humanizer;
+	bezierJitter = config.bezierJitter;
+	fittsMultiplier = config.fittsMultiplier;
+	bezierUpdateRate = config.bezierUpdateRate;
+	if (bezierJitter < 0) bezierJitter = 2;
+	if (fittsMultiplier <= 0.0f) fittsMultiplier = 150.0f;
+	if (bezierUpdateRate <= 0) bezierUpdateRate = 15;
+	targetColorIndex = static_cast<int>(config.targetColor);
 	return true;
 }
 
@@ -885,6 +964,11 @@ static void SaveConfig() {
 	config.invertHold = invertHold;
 	config.recoilControl = recoilControl;
 	config.overloadManualInputs = overloadManualInputs;
+	config.humanizer = humanizer;
+	config.bezierJitter = bezierJitter;
+	config.fittsMultiplier = fittsMultiplier;
+	config.bezierUpdateRate = bezierUpdateRate;
+	config.targetColor = static_cast<colourbot::TargetColor>(targetColorIndex);
 
 	if (!colourbot::SaveConfigFile("config.txt", config, holdKeyIndex, holdKeysCodes, kHoldKeyCount)) {
 		cout << "Failed to save config" << endl;
@@ -1018,6 +1102,12 @@ int main(int, char**)
 				//ImGui::Text("Recol New Method");
 				ImGui::Checkbox("Recoil New Method", &recoil);
 				ImGui::Checkbox("Overload Manual Inputs", &overloadManualInputs);
+				ImGui::Checkbox("Bezier Humanizer", &humanizer);
+				if (humanizer) {
+					ImGui::SliderInt("Jitter Pixels", &bezierJitter, 0, 10);
+					ImGui::SliderFloat("Fitts Multiplier", &fittsMultiplier, 50.0f, 500.0f, "%.1f");
+					ImGui::SliderInt("Update Rate (ms)", &bezierUpdateRate, 1, 100);
+				}
 				ImGui::Checkbox("Mode Switch", &modeSwitchingEnable);
 
 				if (isRunning && modeSwitchingEnable)
@@ -1068,6 +1158,12 @@ int main(int, char**)
 				}
 				ImGui::SameLine();
 				ImGui::Text(currentSortingMethodDescript);
+
+				ImGui::Separator();
+				ImGui::Text("Target Color");
+				ImGui::BeginDisabled(isRunning);
+				ImGui::Combo("##TargetColor", &targetColorIndex, targetColors, 2);
+				ImGui::EndDisabled();
 			}
 
 			if (ImGui::Button("Save Config")) {

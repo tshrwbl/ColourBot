@@ -10,7 +10,7 @@ void CpuDetector::ResetSingleTarget() noexcept {
 	saveLastLocation_ = Vector2(0, 0);
 }
 
-bool CpuDetector::FirstColor(PixelBuffer data, int height, int width, int rowPitch, int trueX, int trueY, Vector2& targetOut) const {
+bool CpuDetector::FirstColor(PixelBuffer data, int height, int width, int rowPitch, int trueX, int trueY, TargetColor colorMode, Vector2& targetOut) const {
 	const int halfWidth = width / 2;
 	const int halfHeight = height / 2;
 	const auto bounds = MakeBounds(halfWidth, halfHeight, trueX, trueY, width, height);
@@ -18,7 +18,7 @@ bool CpuDetector::FirstColor(PixelBuffer data, int height, int width, int rowPit
 	for (int y = bounds.minY; y < bounds.maxY; ++y) {
 		const auto* pixel = data + (static_cast<size_t>(y) * static_cast<size_t>(rowPitch)) + (static_cast<size_t>(bounds.minX) * kPixelStride);
 		for (int x = bounds.minX; x < bounds.maxX; ++x) {
-			if (IsPurpleColor(pixel[2], pixel[1], pixel[0])) {
+			if (IsTargetColor(pixel[2], pixel[1], pixel[0], colorMode)) {
 				targetOut = Vector2(x - halfWidth, y - halfHeight);
 				return true;
 			}
@@ -28,7 +28,7 @@ bool CpuDetector::FirstColor(PixelBuffer data, int height, int width, int rowPit
 	return false;
 }
 
-bool CpuDetector::CustomPriority(PixelBuffer data, int height, int width, int rowPitch, int trueX, int trueY, Vector2& targetOut) const {
+bool CpuDetector::CustomPriority(PixelBuffer data, int height, int width, int rowPitch, int trueX, int trueY, TargetColor colorMode, Vector2& targetOut) const {
 	thread_local std::vector<Vector2> candidates;
 	if (candidates.capacity() < 4096) {
 		candidates.reserve(4096);
@@ -38,7 +38,7 @@ bool CpuDetector::CustomPriority(PixelBuffer data, int height, int width, int ro
 	const int halfWidth = width / 2;
 	const int halfHeight = height / 2;
 	const auto bounds = MakeBounds(halfWidth, halfHeight, trueX, trueY, width, height);
-	CollectPurpleCandidates(data, rowPitch, halfWidth, halfHeight, bounds, candidates);
+	CollectPurpleCandidates(data, rowPitch, halfWidth, halfHeight, bounds, colorMode, candidates);
 	return PickPriorityTarget(candidates, trueX, trueY, targetOut);
 }
 
@@ -51,6 +51,7 @@ bool CpuDetector::SingleTargetPriority(
 	int trueY,
 	int checkingRangeSingleTarget,
 	float speed,
+	TargetColor colorMode,
 	Vector2& targetOut) {
 	thread_local std::vector<Vector2> candidates;
 	if (candidates.capacity() < 4096) {
@@ -63,13 +64,13 @@ bool CpuDetector::SingleTargetPriority(
 
 	if (!notFirstRunSingleTarget_) {
 		const auto bounds = MakeBounds(halfWidth, halfHeight, trueX, trueY, width, height);
-		CollectPurpleCandidates(data, rowPitch, halfWidth, halfHeight, bounds, candidates);
+		CollectPurpleCandidates(data, rowPitch, halfWidth, halfHeight, bounds, colorMode, candidates);
 	}
 	else {
 		const int lastX = static_cast<int>((saveLastLocation_.x * (1.0f - speed)) + halfWidth);
 		const int lastY = static_cast<int>((saveLastLocation_.y * (1.0f - speed)) + halfHeight);
 		const auto bounds = MakeBounds(lastX, lastY, checkingRangeSingleTarget, checkingRangeSingleTarget, width, height);
-		CollectPurpleCandidates(data, rowPitch, halfWidth, halfHeight, bounds, candidates);
+		CollectPurpleCandidates(data, rowPitch, halfWidth, halfHeight, bounds, colorMode, candidates);
 	}
 
 	if (!PickPriorityTarget(candidates, trueX, trueY, targetOut)) {
@@ -82,11 +83,11 @@ bool CpuDetector::SingleTargetPriority(
 	return true;
 }
 
-void CpuDetector::CollectPurpleCandidates(PixelBuffer data, int rowPitch, int halfWidth, int halfHeight, const ScanBounds& bounds, std::vector<Vector2>& out) {
+void CpuDetector::CollectPurpleCandidates(PixelBuffer data, int rowPitch, int halfWidth, int halfHeight, const ScanBounds& bounds, TargetColor colorMode, std::vector<Vector2>& out) {
 	for (int y = bounds.minY; y < bounds.maxY; ++y) {
 		const auto* pixel = data + (static_cast<size_t>(y) * static_cast<size_t>(rowPitch)) + (static_cast<size_t>(bounds.minX) * kPixelStride);
 		for (int x = bounds.minX; x < bounds.maxX; ++x) {
-			if (IsPurpleColor(pixel[2], pixel[1], pixel[0])) {
+			if (IsTargetColor(pixel[2], pixel[1], pixel[0], colorMode)) {
 				out.emplace_back(x - halfWidth, y - halfHeight);
 			}
 			pixel += kPixelStride;

@@ -27,10 +27,16 @@ struct ScanBounds {
 	int maxY;
 };
 
+enum class TargetColor : int {
+	Purple = 0,
+	DarkRed = 1
+};
+
 struct GpuDetectionParams {
 	ScanBounds bounds{};
 	int centerX{};
 	int centerY{};
+	TargetColor colorMode{TargetColor::Purple};
 };
 
 [[nodiscard]] inline ScanBounds MakeBounds(int centerX, int centerY, int rangeX, int rangeY, int width, int height) {
@@ -44,25 +50,38 @@ struct GpuDetectionParams {
 	};
 }
 
-[[nodiscard]] inline bool IsPurpleColor(std::uint8_t red, std::uint8_t green, std::uint8_t blue) {
-	if (green >= 170) {
-		return false;
-	}
+[[nodiscard]] inline bool IsTargetColor(std::uint8_t red, std::uint8_t green, std::uint8_t blue, TargetColor colorMode) {
+	if (colorMode == TargetColor::Purple) {
+		if (green >= 170) {
+			return false;
+		}
 
-	if (green >= 120) {
-		return std::abs(int(red) - int(blue)) <= 8 &&
-			red - green >= 50 &&
-			blue - green >= 50 &&
-			red >= 105 &&
-			blue >= 105;
-	}
+		if (green >= 120) {
+			return std::abs(int(red) - int(blue)) <= 8 &&
+				red - green >= 50 &&
+				blue - green >= 50 &&
+				red >= 105 &&
+				blue >= 105;
+		}
 
-	return std::abs(int(red) - int(blue)) <= 13 &&
-		red - green >= 60 &&
-		blue - green >= 60 &&
-		red >= 110 &&
-		blue >= 100;
+		return std::abs(int(red) - int(blue)) <= 13 &&
+			red - green >= 60 &&
+			blue - green >= 60 &&
+			red >= 110 &&
+			blue >= 100;
+	} else if (colorMode == TargetColor::DarkRed) {
+		if (red < 55 || red > 95) return false;
+		if (green > 45) return false;
+		if (blue > 55) return false;
+
+		if (std::abs(int(blue) - int(green)) > 15) return false;
+		if (red - blue < 25) return false;
+		if (red - green < 30) return false;
+
+		return true;
+	}
+	
+	return false;
 }
 
 } // namespace colourbot
-

@@ -52,31 +52,44 @@ cbuffer ScanConstants : register(b0) {
     uint CenterY;
     uint GroupsX;
     uint WavesPerGroup;
-    uint Padding0;
+    uint TargetColorMode;
     uint Padding1;
 };
 
 Texture2D<float4> SourceTexture : register(t0);
 RWStructuredBuffer<uint4> WaveResults : register(u0);
 
-bool IsPurple(uint red, uint green, uint blue) {
-    if (green >= 170u) {
-        return false;
-    }
+bool IsTargetColor(uint red, uint green, uint blue, uint mode) {
+    if (mode == 0u) {
+        if (green >= 170u) {
+            return false;
+        }
 
-    if (green >= 120u) {
-        return (abs((int)red - (int)blue) <= 8) &&
-               (red - green >= 50u) &&
-               (blue - green >= 50u) &&
-               (red >= 105u) &&
-               (blue >= 105u);
-    }
+        if (green >= 120u) {
+            return (abs((int)red - (int)blue) <= 8) &&
+                   (red - green >= 50u) &&
+                   (blue - green >= 50u) &&
+                   (red >= 105u) &&
+                   (blue >= 105u);
+        }
 
-    return (abs((int)red - (int)blue) <= 13) &&
-           (red - green >= 60u) &&
-           (blue - green >= 60u) &&
-           (red >= 110u) &&
-           (blue >= 100u);
+        return (abs((int)red - (int)blue) <= 13) &&
+               (red - green >= 60u) &&
+               (blue - green >= 60u) &&
+               (red >= 110u) &&
+               (blue >= 100u);
+    } else if (mode == 1u) {
+        if (red < 55u || red > 95u) return false;
+        if (green > 45u) return false;
+        if (blue > 55u) return false;
+
+        if ((uint)abs((int)blue - (int)green) > 15u) return false;
+        if ((int)red - (int)blue < 25) return false;
+        if ((int)red - (int)green < 30) return false;
+
+        return true;
+    }
+    return false;
 }
 
 [numthreads(16, 16, 1)]
@@ -102,7 +115,7 @@ void main(
         uint green = (uint)round(saturate(color.y) * 255.0f);
         uint red = (uint)round(saturate(color.z) * 255.0f);
 
-        if (IsPurple(red, green, blue)) {
+        if (IsTargetColor(red, green, blue, TargetColorMode)) {
             int dx = (int)dispatchThreadId.x - (int)CenterX;
             int dy = (int)dispatchThreadId.y - (int)CenterY;
             score = (uint)(dx * dx + dy * dy);
@@ -1155,6 +1168,7 @@ bool GpuColorDetectorDx12::Detect(const GpuDetectionParams& params, Vector2& tar
 	scan.centerY = static_cast<std::uint32_t>(params.centerY);
 	scan.groupsX = static_cast<std::uint32_t>(groupsX_);
 	scan.wavesPerGroup = static_cast<std::uint32_t>(wavesPerGroup_);
+	scan.colorMode = static_cast<std::uint32_t>(params.colorMode);
 
 	commandList_->SetPipelineState(scanPso_.Get());
 	commandList_->SetComputeRoot32BitConstants(kRootParamConstants, 12, &scan, 0);

@@ -40,7 +40,8 @@ private:
 		std::uint32_t centerY{};
 		std::uint32_t groupsX{};
 		std::uint32_t wavesPerGroup{};
-		std::uint32_t padding[2]{};
+		std::uint32_t colorMode{};
+		std::uint32_t padding1{};
 	};
 
 	struct alignas(16) ReduceConstants {
