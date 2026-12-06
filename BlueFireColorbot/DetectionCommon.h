@@ -32,11 +32,18 @@ enum class TargetColor : int {
 	DarkRed = 1
 };
 
+enum class GpuScoringMode : std::uint32_t {
+	Closest = 0,
+	ClosestCluster = 1,
+	TopPriority = 2
+};
+
 struct GpuDetectionParams {
 	ScanBounds bounds{};
 	int centerX{};
 	int centerY{};
 	TargetColor colorMode{TargetColor::Purple};
+	GpuScoringMode scoringMode{GpuScoringMode::Closest};
 };
 
 [[nodiscard]] inline ScanBounds MakeBounds(int centerX, int centerY, int rangeX, int rangeY, int width, int height) {

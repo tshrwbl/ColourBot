@@ -13,6 +13,12 @@ struct IDxcBlob;
 
 namespace colourbot {
 
+enum class GpuDetectStatus {
+	NoNewFrame = 0,
+	NewMiss = 1,
+	NewTarget = 2
+};
+
 class GpuColorDetectorDx12 {
 public:
 	~GpuColorDetectorDx12();
@@ -20,6 +26,8 @@ public:
 	bool Initialize(int width, int height, HWND gameWindow);
 	[[nodiscard]] bool IsReady() const noexcept;
 	bool Detect(const GpuDetectionParams& params, Vector2& targetOut);
+	GpuDetectStatus DetectFrame(const GpuDetectionParams& params, Vector2& targetOut);
+	void ResetTracking() noexcept;
 
 private:
 	struct GroupResult {
@@ -41,7 +49,11 @@ private:
 		std::uint32_t groupsX{};
 		std::uint32_t wavesPerGroup{};
 		std::uint32_t colorMode{};
-		std::uint32_t padding1{};
+		std::uint32_t scoringMode{};
+		std::uint32_t startGroupX{};
+		std::uint32_t startGroupY{};
+		std::uint32_t dispatchGroupsX{};
+		std::uint32_t padding0{};
 	};
 
 	struct alignas(16) ReduceConstants {
@@ -67,6 +79,8 @@ private:
 		Microsoft::WRL::ComPtr<ID3D12Resource> readbackBuffer;
 		GroupResult* mappedReadback = nullptr;
 		std::uint64_t submittedFenceValue = 0;
+		int centerX = 0;
+		int centerY = 0;
 	};
 
 	struct CaptureContext;
@@ -84,7 +98,8 @@ private:
 	void CloseFenceEvent() noexcept;
 	void CloseCaptureSharedHandles() noexcept;
 	bool SubmitAndSignal(FrameContext& frame);
-	bool TryConsumeResult(const FrameContext& frame, const GpuDetectionParams& params, Vector2& targetOut) const;
+	GpuDetectStatus DetectInternal(const GpuDetectionParams& params, Vector2& targetOut, bool deduplicateFrames);
+	GpuDetectStatus TryConsumeResult(const FrameContext& frame, Vector2& targetOut, bool deduplicateFrames);
 	[[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle(std::uint32_t descriptorIndex) const noexcept;
 	[[nodiscard]] D3D12_GPU_DESCRIPTOR_HANDLE GpuHandle(std::uint32_t descriptorIndex) const noexcept;
 	void Transition(
@@ -103,6 +118,7 @@ private:
 
 	std::uint32_t currentFrameIndex_{ 0 };
 	std::uint64_t nextFenceValue_{ 1 };
+	std::uint64_t lastConsumedFenceValue_{ 0 };
 
 	Microsoft::WRL::ComPtr<ID3D12Device> device_;
 	Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;

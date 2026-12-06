@@ -39,7 +39,9 @@ using namespace std;
 
 //#define PROCESS_NAME L"VALORANT  " 
 //#define PROCESS_NAME L"Untitled - Paint" 
-#define PROCESS_NAME L"aimlab_tb" 
+//#define PROCESS_NAME L"aimlab_tb" 
+//#define PROCESS_NAME L"AimTrain" 
+#define PROCESS_NAME L"openVaim" 
 
 #define DEBUGDIR L"Test"
 
@@ -89,8 +91,9 @@ int maxY = 300;
 //inline float recoilms = 0.2;
 bool recoil = false;
 
-int trueX = 0;
-int trueY = 0;
+bool showFovSelection = false;
+int trueX = maxX;
+int trueY = maxY;
 
 int onTargetLockX = 50;
 int onTargetLockY = 50;
@@ -176,6 +179,52 @@ colourbot::GpuColorDetectorDx12 gpuDetectorDx12;
 bool gpuDetectorDx12Available = false;
 bool desktopDuplicationAvailable = false;
 
+struct GpuTargetPriorityState {
+	bool locked{ false };
+	bool justAcquired{ false };
+	Vector2 lastTargetRel{ 0, 0 };
+	int missedFrames{ 0 };
+
+	void Reset() noexcept {
+		locked = false;
+		justAcquired = false;
+		lastTargetRel = Vector2(0, 0);
+		missedFrames = 0;
+	}
+
+	colourbot::ScanBounds BuildScanBounds(
+		int halfWidth,
+		int halfHeight,
+		int frameWidth,
+		int frameHeight,
+		int fovX,
+		int fovY,
+		int trackingRange,
+		float moveSpeed,
+		bool useInstantFlick) const noexcept {
+		const auto fovBounds = MakeBounds(halfWidth, halfHeight, fovX, fovY, frameWidth, frameHeight);
+		if (!locked) {
+			return fovBounds;
+		}
+
+		const float remainingScale = useInstantFlick ? 0.0f : (std::max)(0.0f, 1.0f - moveSpeed);
+		const int predX = static_cast<int>(lastTargetRel.x * remainingScale) + halfWidth;
+		const int predY = static_cast<int>(lastTargetRel.y * remainingScale) + halfHeight;
+		const int rangeX = (std::max)(trackingRange, 1);
+		const int lowerY = rangeX;
+		const int upperY = justAcquired ? (std::max)(rangeX * 2, 50) : rangeX;
+
+		return {
+			(std::max)(fovBounds.minX, predX - rangeX),
+			(std::min)(fovBounds.maxX, predX + rangeX),
+			(std::max)(fovBounds.minY, predY - upperY),
+			(std::min)(fovBounds.maxY, predY + lowerY)
+		};
+	}
+};
+
+GpuTargetPriorityState gpuTargetPriority;
+
 InterceptionContext context;
 InterceptionDevice device;
 InterceptionStroke stroke;
@@ -227,7 +276,9 @@ enum class SortingMethod {
 	CustomPriority = 0,
 	FirstColor = 1,
 	SingleTargetPriority = 2,
-	GpuFast = 3
+	GpuFast = 3,
+	ProgressiveTrack = 4,
+	GpuTargetPriority = 5
 };
 SortingMethod currentSortingMethod = SortingMethod::CustomPriority;
 
@@ -345,12 +396,25 @@ static void MoveMouseFromScreenPosition(Vector2 front, int height, int width) {
 		float t = static_cast<float>(elapsedMs) / bezierMT;
 		if (t > 1.0f) t = 1.0f;
 
-		float ease = 1.0f - std::pow(1.0f - t, 3.0f);
+		// Asymmetric ease: fast acceleration at start, smooth deceleration at end
+		// Mimics human flick — snap toward target then settle in
+		float ease;
+		if (t < 0.3f) {
+			// Initial burst: quadratic ease-in (accelerate)
+			float tn = t / 0.3f;
+			ease = 0.5f * tn * tn;
+		} else {
+			// Deceleration phase: cubic ease-out (settle)
+			float tn = (t - 0.3f) / 0.7f;
+			ease = 0.5f + 0.5f * (1.0f - std::pow(1.0f - tn, 3.0f));
+		}
 		float curveIntensity = 4.0f * t * (1.0f - t);
 		
 		int perpX = -moveY;
 		int perpY = moveX;
-		float offsetScale = 0.15f * curveIntensity; 
+		// Dampen perpendicular offset when close to target — avoids artificial jitter when nearly on-target
+		float distToTarget = std::sqrt(static_cast<float>(moveX * moveX + moveY * moveY));
+		float offsetScale = (distToTarget > 20.0f) ? 0.15f * curveIntensity : 0.0f; 
 
 		float currentSpeed = (std::max)(0.05f, ease * speed * 2.0f);
 		
@@ -397,7 +461,11 @@ static bool RunCpuSorting(PixelBuffer data, int height, int width, int rowPitch)
 		found = cpuDetector.FirstColor(data, height, width, rowPitch, trueX, trueY, colorMode, target);
 		break;
 	case SortingMethod::SingleTargetPriority:
+	case SortingMethod::GpuTargetPriority:
 		found = cpuDetector.SingleTargetPriority(data, height, width, rowPitch, trueX, trueY, checkingRangeSingleTarget, speed, colorMode, target);
+		break;
+	case SortingMethod::ProgressiveTrack:
+		found = cpuDetector.ProgressiveTrack(data, height, width, rowPitch, trueX, trueY, colorMode, target);
 		break;
 	case SortingMethod::GpuFast:
 	default:
@@ -421,6 +489,10 @@ static const char* SortingMethodToString(SortingMethod method) noexcept {
 		return "SingleTarget";
 	case SortingMethod::GpuFast:
 		return "GpuFast";
+	case SortingMethod::ProgressiveTrack:
+		return "ProgressiveTrack";
+	case SortingMethod::GpuTargetPriority:
+		return "GpuTargetPriority";
 	default:
 		return "Unknown";
 	}
@@ -576,20 +648,106 @@ static bool CaptureFrameWithDesktopDuplication() {
 	return true;
 }
 
+struct WindowSearchContext {
+	const wchar_t* target;
+	HWND prefixMatch{ nullptr };
+	HWND substringMatch{ nullptr };
+};
+
+static HWND FindGameWindow(const wchar_t* targetTitle) {
+	if (!targetTitle || targetTitle[0] == L'\0') {
+		return nullptr;
+	}
+
+	// 1. Try exact match first (standard native games like VALORANT or Untitled - Paint)
+	HWND exactHwnd = FindWindowW(NULL, targetTitle);
+	if (exactHwnd && IsWindow(exactHwnd)) {
+		return exactHwnd;
+	}
+
+	// 2. Try prefix and substring matching across visible top-level windows
+	WindowSearchContext ctx{ targetTitle, nullptr, nullptr };
+
+	EnumWindows([](HWND hwnd, LPARAM lParam) -> BOOL {
+		if (!IsWindowVisible(hwnd)) {
+			return TRUE;
+		}
+
+		RECT r{};
+		if (!GetClientRect(hwnd, &r) || (r.right - r.left <= 0) || (r.bottom - r.top <= 0)) {
+			return TRUE;
+		}
+
+		wchar_t windowTitle[512]{};
+		int len = GetWindowTextW(hwnd, windowTitle, static_cast<int>(std::size(windowTitle)));
+		if (len <= 0) {
+			return TRUE;
+		}
+
+		auto* context = reinterpret_cast<WindowSearchContext*>(lParam);
+
+		// Check if title starts with targetTitle (e.g., "aimlab_tb - Google Chrome")
+		if (wcsstr(windowTitle, context->target) == windowTitle) {
+			context->prefixMatch = hwnd;
+			return FALSE; // Exact prefix match found, stop early
+		}
+
+		// Or contains targetTitle anywhere in title
+		if (!context->substringMatch && wcsstr(windowTitle, context->target) != nullptr) {
+			context->substringMatch = hwnd;
+		}
+
+		return TRUE;
+	}, reinterpret_cast<LPARAM>(&ctx));
+
+	if (ctx.prefixMatch) {
+		return ctx.prefixMatch;
+	}
+	return ctx.substringMatch;
+}
+
 static bool InitColor() {
 	// ==== FIND WINDOW ==== 
-	RECT rect;
-	game_window = FindWindowW(NULL, PROCESS_NAME);
-	GetClientRect(game_window, &rect);
+	RECT rect{};
+	game_window = FindGameWindow(PROCESS_NAME);
+	if (!game_window) {
+		std::wcout << L"Failed to find window matching: \"" << PROCESS_NAME << L"\"" << std::endl;
+		std::cout << "Make sure the game or Dummy FPS range is open and visible." << std::endl;
+		return false;
+	}
+
+	if (!GetClientRect(game_window, &rect)) {
+		std::cout << "Failed to get client rect for window" << std::endl;
+		return false;
+	}
+
+	wchar_t detectedTitle[512]{};
+	GetWindowTextW(game_window, detectedTitle, static_cast<int>(std::size(detectedTitle)));
+	std::wcout << L"Found target window: \"" << detectedTitle << L"\"" << std::endl;
 
 	// ==== SCALING FACTOR ====
-	HDC monitor = GetDC(game_window); // GetDC(NULL);
+	HDC monitor = GetDC(game_window);
+	if (!monitor) {
+		monitor = GetDC(NULL);
+	}
 
 	int current = GetDeviceCaps(monitor, VERTRES);
 	int total = GetDeviceCaps(monitor, DESKTOPVERTRES);
+	if (monitor) {
+		ReleaseDC(game_window, monitor);
+	}
+
+	if (current <= 0) current = 1;
+	if (total <= 0) total = current;
 
 	width = (rect.right - rect.left) * total / current;
 	height = (rect.bottom - rect.top) * total / current;
+
+	if (width <= 0 || height <= 0) {
+		std::cout << "Invalid window client dimensions: " << width << "x" << height
+			<< " (window may be minimized or offscreen)." << std::endl;
+		return false;
+	}
 
 	// ==== CREATE DEVICE ==== 
 
@@ -693,9 +851,18 @@ static bool ScreenGrab(bool runTargeting) {
 	const int frameHeight = static_cast<int>(desc.Height);
 	const int halfWidth = frameWidth / 2;
 	const int halfHeight = frameHeight / 2;
+	if (!flickAim) {
+		trueX = maxX;
+		trueY = maxY;
+	} else {
+		trueX = (std::min)(trueX, maxX);
+		trueY = (std::min)(trueY, maxY);
+	}
 	const bool wantsGpuDetection =
 		runTargeting &&
-		currentSortingMethod == SortingMethod::GpuFast &&
+		(currentSortingMethod == SortingMethod::GpuFast ||
+		 currentSortingMethod == SortingMethod::GpuTargetPriority ||
+		 currentSortingMethod == SortingMethod::ProgressiveTrack) &&
 		gpuDetectorDx12Available;
 	const bool debugCaptureRequested = requestDebugCapture.load(std::memory_order_relaxed);
 	const bool needsDx11FrameCapture =
@@ -735,17 +902,72 @@ static bool ScreenGrab(bool runTargeting) {
 	auto detectionStart = std::chrono::high_resolution_clock::now();
 
 	if (wantsGpuDetection) {
-		const auto bounds = MakeBounds(halfWidth, halfHeight, trueX, trueY, frameWidth, frameHeight);
 		colourbot::GpuDetectionParams params{};
-		params.bounds = bounds;
 		params.centerX = halfWidth;
 		params.centerY = halfHeight;
 		params.colorMode = static_cast<colourbot::TargetColor>(targetColorIndex);
 
-		Vector2 target{};
-		if (gpuDetectorDx12.Detect(params, target)) {
-			MoveMouseFromScreenPosition(target, frameHeight, frameWidth);
-			targetFound = true;
+		if (currentSortingMethod == SortingMethod::GpuTargetPriority) {
+			const bool useInstantFlick = flickAim && !humanizer;
+			params.bounds = gpuTargetPriority.BuildScanBounds(
+				halfWidth,
+				halfHeight,
+				frameWidth,
+				frameHeight,
+				trueX,
+				trueY,
+				checkingRangeSingleTarget,
+				speed,
+				useInstantFlick);
+			params.scoringMode = gpuTargetPriority.locked
+				? colourbot::GpuScoringMode::TopPriority
+				: colourbot::GpuScoringMode::ClosestCluster;
+
+			Vector2 target{};
+			const auto status = gpuDetectorDx12.DetectFrame(params, target);
+			if (status == colourbot::GpuDetectStatus::NewTarget) {
+				if (std::abs(target.x) <= trueX && std::abs(target.y) <= trueY) {
+					gpuTargetPriority.justAcquired = !gpuTargetPriority.locked;
+					gpuTargetPriority.locked = true;
+					gpuTargetPriority.lastTargetRel = target;
+					gpuTargetPriority.missedFrames = 0;
+					MoveMouseFromScreenPosition(target, frameHeight, frameWidth);
+					targetFound = true;
+				} else {
+					gpuTargetPriority.Reset();
+				}
+			} else if (status == colourbot::GpuDetectStatus::NewMiss) {
+				++gpuTargetPriority.missedFrames;
+				if (gpuTargetPriority.missedFrames >= 2) {
+					gpuTargetPriority.Reset();
+				}
+			} else {
+				// Preserve flickAim FOV lock while waiting for the next GPU frame
+				targetFound = gpuTargetPriority.locked;
+			}
+		} else {
+			params.bounds = MakeBounds(halfWidth, halfHeight, trueX, trueY, frameWidth, frameHeight);
+
+			Vector2 target{};
+			if (gpuDetectorDx12.Detect(params, target)) {
+				if (currentSortingMethod == SortingMethod::ProgressiveTrack) {
+					// Feed GPU result through progressive tracking for pixel-lock smoothing
+					Vector2 smoothed = target;
+					cpuDetector.FeedGpuResult(target, frameWidth, frameHeight);
+					cpuDetector.GetTrackedRelativePos(smoothed);
+					MoveMouseFromScreenPosition(smoothed, frameHeight, frameWidth);
+				} else {
+					MoveMouseFromScreenPosition(target, frameHeight, frameWidth);
+				}
+				targetFound = true;
+			} else if (currentSortingMethod == SortingMethod::ProgressiveTrack) {
+				// GPU found nothing — let progressive tracker use grace period or go global
+				Vector2 held{};
+				if (cpuDetector.GetTrackedGracePos(held)) {
+					MoveMouseFromScreenPosition(held, frameHeight, frameWidth);
+					targetFound = true;
+				}
+			}
 		}
 		usedGpuDetection = true;
 	}
@@ -842,7 +1064,14 @@ static void ScreenGrabMain() {
 
 			if (shouldRun) {
 				if (testFull360) {
-					MoveMouse(full360, 0);
+					int remaining = full360;
+					int step = (remaining > 0) ? 60 : -60;
+					while (std::abs(remaining) > 0 && testFull360) {
+						int currentStep = (std::abs(remaining) < std::abs(step)) ? remaining : step;
+						MoveMouse(currentStep, 0);
+						remaining -= currentStep;
+						Sleep(2);
+					}
 					Sleep(1000);
 				}
 				else {
@@ -859,6 +1088,9 @@ static void ScreenGrabMain() {
 				/*if (isDebugging)
 					system("cls");*/
 				cpuDetector.ResetSingleTarget();
+				cpuDetector.ResetProgressiveTrack();
+				gpuTargetPriority.Reset();
+				gpuDetectorDx12.ResetTracking();
 			}
 		}
 		else {
@@ -873,7 +1105,10 @@ const char* currentSortingMethodName;
 const char* currentSortingMethodDescript;
 void UpdateSortingMethod(int id) {
 	cpuDetector.ResetSingleTarget();
-	switch (id % 4)
+	cpuDetector.ResetProgressiveTrack();
+	gpuTargetPriority.Reset();
+	gpuDetectorDx12.ResetTracking();
+	switch (id % 6)
 	{
 	case 0:
 		currentSortingMethod = SortingMethod::CustomPriority;
@@ -894,6 +1129,16 @@ void UpdateSortingMethod(int id) {
 		currentSortingMethod = SortingMethod::GpuFast;
 		currentSortingMethodName = "GPU DX12 Wave";
 		currentSortingMethodDescript = gpuDetectorDx12Available ? "SM6 wave-intrinsic compute path" : "DX12/SM6 unavailable, falls back to CPU";
+		break;
+	case 4:
+		currentSortingMethod = SortingMethod::ProgressiveTrack;
+		currentSortingMethodName = "Progressive Tracker";
+		currentSortingMethodDescript = "Smooth tracking with pixel-lock and radial expansion";
+		break;
+	case 5:
+		currentSortingMethod = SortingMethod::GpuTargetPriority;
+		currentSortingMethodName = "GPU Target Priority";
+		currentSortingMethodDescript = gpuDetectorDx12Available ? "Pure GPU locked-on head priority" : "DX12/SM6 unavailable, falls back to CPU Target Priority";
 		break;
 	default:
 		break;
@@ -927,6 +1172,8 @@ static bool ReadConfig() {
 	speed = config.speed;
 	maxX = config.maxX;
 	maxY = config.maxY;
+	trueX = maxX;
+	trueY = maxY;
 	offset[0] = config.offset[0];
 	offset[1] = config.offset[1];
 	flickAim = config.flickAim;
@@ -1081,17 +1328,20 @@ int main(int, char**)
 				ImGui::InputInt("Full360", &full360);
 
 				if (holdKeyIndex > 0) {
-					ImGui::Text("Testing Full360, you most scope with vandal\nand configure so it turns 360 degrees\nwhen pressing [%s]", holdKeys[holdKeyIndex]);
+					ImGui::Text("Testing Full360: configure so it turns 360 degrees\nwhen pressing [%s]\n(Dummy FPS default sens 1.0 = ~2856 counts)", holdKeys[holdKeyIndex]);
 				}
 				else {
-					ImGui::Text("Testing Full360, you most scope with vandal\nand configure so it turns 360 degrees");
+					ImGui::Text("Testing Full360: configure so it turns 360 degrees\n(Dummy FPS default sens 1.0 = ~2856 counts)");
 				}
 			}
 			else {
 				ImGui::SliderFloat("Speed", &speed, 0.0f, 1.0f);
 				//ImGui::InputFloat("Speed", &speed, 0.0f, 1.0f);
-				ImGui::SliderInt("FovX", &maxX, 50, width / 2);
-				ImGui::SliderInt("FovY", &maxY, 50, height / 2);
+				ImGui::Checkbox("FOV", &showFovSelection);
+				if (showFovSelection) {
+					ImGui::SliderInt("FovX", &maxX, 50, width / 2);
+					ImGui::SliderInt("FovY", &maxY, 50, height / 2);
+				}
 				ImGui::InputInt2("Offset XY", offset);
 				ImGui::InputInt("Full360", &full360);
 				ImGui::Text("Flick Aimbot");

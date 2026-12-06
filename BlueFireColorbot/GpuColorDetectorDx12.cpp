@@ -53,7 +53,11 @@ cbuffer ScanConstants : register(b0) {
     uint GroupsX;
     uint WavesPerGroup;
     uint TargetColorMode;
-    uint Padding1;
+    uint ScoringMode;
+    uint StartGroupX;
+    uint StartGroupY;
+    uint DispatchGroupsX;
+    uint Padding0;
 };
 
 Texture2D<float4> SourceTexture : register(t0);
@@ -92,6 +96,32 @@ bool IsTargetColor(uint red, uint green, uint blue, uint mode) {
     return false;
 }
 
+bool SampleMatches(int2 coord, uint width, uint height, uint minX, uint maxX, uint minY, uint maxY, uint mode) {
+    if (coord.x < (int)minX || coord.x >= (int)maxX || coord.y < (int)minY || coord.y >= (int)maxY) {
+        return false;
+    }
+    if (coord.x < 0 || coord.x >= (int)width || coord.y < 0 || coord.y >= (int)height) {
+        return false;
+    }
+    float4 c = SourceTexture.Load(int3(coord, 0));
+    uint b = (uint)round(saturate(c.x) * 255.0f);
+    uint g = (uint)round(saturate(c.y) * 255.0f);
+    uint r = (uint)round(saturate(c.z) * 255.0f);
+    return IsTargetColor(r, g, b, mode);
+}
+
+bool HasTargetNeighbor(int2 coord, uint width, uint height, uint minX, uint maxX, uint minY, uint maxY, uint mode) {
+    if (SampleMatches(coord + int2( 1,  0), width, height, minX, maxX, minY, maxY, mode)) return true;
+    if (SampleMatches(coord + int2(-1,  0), width, height, minX, maxX, minY, maxY, mode)) return true;
+    if (SampleMatches(coord + int2( 0,  1), width, height, minX, maxX, minY, maxY, mode)) return true;
+    if (SampleMatches(coord + int2( 0, -1), width, height, minX, maxX, minY, maxY, mode)) return true;
+    if (SampleMatches(coord + int2( 1,  1), width, height, minX, maxX, minY, maxY, mode)) return true;
+    if (SampleMatches(coord + int2(-1,  1), width, height, minX, maxX, minY, maxY, mode)) return true;
+    if (SampleMatches(coord + int2( 1, -1), width, height, minX, maxX, minY, maxY, mode)) return true;
+    if (SampleMatches(coord + int2(-1, -1), width, height, minX, maxX, minY, maxY, mode)) return true;
+    return false;
+}
+
 [numthreads(16, 16, 1)]
 void main(
     uint3 dispatchThreadId : SV_DispatchThreadID,
@@ -103,24 +133,37 @@ void main(
     uint outY = 0u;
     bool found = false;
 
-    if (dispatchThreadId.x < Width &&
-        dispatchThreadId.y < Height &&
-        dispatchThreadId.x >= MinX &&
-        dispatchThreadId.x < MaxX &&
-        dispatchThreadId.y >= MinY &&
-        dispatchThreadId.y < MaxY)
+    const uint2 pixelCoord = uint2(StartGroupX * 16u + dispatchThreadId.x, StartGroupY * 16u + dispatchThreadId.y);
+
+    if (pixelCoord.x < Width &&
+        pixelCoord.y < Height &&
+        pixelCoord.x >= MinX &&
+        pixelCoord.x < MaxX &&
+        pixelCoord.y >= MinY &&
+        pixelCoord.y < MaxY)
     {
-        float4 color = SourceTexture.Load(int3(dispatchThreadId.xy, 0));
+        float4 color = SourceTexture.Load(int3(pixelCoord, 0));
         uint blue = (uint)round(saturate(color.x) * 255.0f);
         uint green = (uint)round(saturate(color.y) * 255.0f);
         uint red = (uint)round(saturate(color.z) * 255.0f);
 
         if (IsTargetColor(red, green, blue, TargetColorMode)) {
-            int dx = (int)dispatchThreadId.x - (int)CenterX;
-            int dy = (int)dispatchThreadId.y - (int)CenterY;
-            score = (uint)(dx * dx + dy * dy);
-            outX = dispatchThreadId.x;
-            outY = dispatchThreadId.y;
+            int dx = (int)pixelCoord.x - (int)CenterX;
+            int dy = (int)pixelCoord.y - (int)CenterY;
+            uint distSq = (uint)(dx * dx + dy * dy);
+            if (ScoringMode == 0u) {
+                score = distSq;
+            } else {
+                bool hasNeighbor = HasTargetNeighbor(int2(pixelCoord), Width, Height, MinX, MaxX, MinY, MaxY, TargetColorMode);
+                uint isolatedBit = hasNeighbor ? 0u : 0x80000000u;
+                if (ScoringMode == 1u) {
+                    score = isolatedBit | min(distSq, 0x7ffffffeu);
+                } else {
+                    score = isolatedBit | ((pixelCoord.y & 0x7fffu) << 16) | min(distSq, 0xfffeu);
+                }
+            }
+            outX = pixelCoord.x;
+            outY = pixelCoord.y;
             found = true;
         }
     }
@@ -135,7 +178,7 @@ void main(
     if (WaveIsFirstLane()) {
         const uint waveSize = WaveGetLaneCount();
         const uint waveIndex = groupIndex / waveSize;
-        const uint groupLinear = groupId.y * GroupsX + groupId.x;
+        const uint groupLinear = groupId.y * DispatchGroupsX + groupId.x;
         const uint outIndex = groupLinear * WavesPerGroup + waveIndex;
         WaveResults[outIndex] = uint4(waveBestScore, waveBestX, waveBestY, waveFound ? 1u : 0u);
     }
@@ -228,7 +271,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     const uint waveBestX = WaveActiveMin(isWaveBest ? outX : 0xffffffffu);
     const uint waveBestY = WaveActiveMin(isWaveBest ? outY : 0xffffffffu);
 
-    if (WaveIsFirstLane()) {
+    if (WaveIsFirstLane() && lane == 0u) {
         FinalResult[0] = uint4(waveBestScore, waveBestX, waveBestY, waveFound ? 1u : 0u);
     }
 }
@@ -336,6 +379,7 @@ bool GpuColorDetectorDx12::Initialize(int width, int height, HWND gameWindow) {
 	groupsCount_ = groupsX_ * groupsY_;
 	currentFrameIndex_ = 0;
 	nextFenceValue_ = 1;
+	lastConsumedFenceValue_ = 0;
 
 	if (!CreateDeviceAndQueue()) {
 		return false;
@@ -984,24 +1028,31 @@ bool GpuColorDetectorDx12::SubmitAndSignal(FrameContext& frame) {
 	return true;
 }
 
-bool GpuColorDetectorDx12::TryConsumeResult(
+GpuDetectStatus GpuColorDetectorDx12::TryConsumeResult(
 	const FrameContext& frame,
-	const GpuDetectionParams& params,
-	Vector2& targetOut) const {
+	Vector2& targetOut,
+	bool deduplicateFrames) {
 	if (frame.submittedFenceValue == 0 || frame.mappedReadback == nullptr) {
-		return false;
+		return GpuDetectStatus::NoNewFrame;
+	}
+	if (deduplicateFrames && frame.submittedFenceValue <= lastConsumedFenceValue_) {
+		return GpuDetectStatus::NoNewFrame;
 	}
 	if (fence_->GetCompletedValue() < frame.submittedFenceValue) {
-		return false;
+		return GpuDetectStatus::NoNewFrame;
+	}
+
+	if (deduplicateFrames) {
+		lastConsumedFenceValue_ = frame.submittedFenceValue;
 	}
 
 	const GroupResult& result = *frame.mappedReadback;
 	if (result.found == 0u) {
-		return false;
+		return GpuDetectStatus::NewMiss;
 	}
 
-	targetOut = Vector2(static_cast<int>(result.x) - params.centerX, static_cast<int>(result.y) - params.centerY);
-	return true;
+	targetOut = Vector2(static_cast<int>(result.x) - frame.centerX, static_cast<int>(result.y) - frame.centerY);
+	return GpuDetectStatus::NewTarget;
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE GpuColorDetectorDx12::CpuHandle(std::uint32_t descriptorIndex) const noexcept {
@@ -1116,9 +1167,26 @@ bool GpuColorDetectorDx12::CaptureFrameToTexture() {
 	return false;
 }
 
+void GpuColorDetectorDx12::ResetTracking() noexcept {
+	if (nextFenceValue_ > 1) {
+		lastConsumedFenceValue_ = nextFenceValue_ - 1;
+	}
+}
+
 bool GpuColorDetectorDx12::Detect(const GpuDetectionParams& params, Vector2& targetOut) {
+	return DetectInternal(params, targetOut, false) == GpuDetectStatus::NewTarget;
+}
+
+GpuDetectStatus GpuColorDetectorDx12::DetectFrame(const GpuDetectionParams& params, Vector2& targetOut) {
+	return DetectInternal(params, targetOut, true);
+}
+
+GpuDetectStatus GpuColorDetectorDx12::DetectInternal(
+	const GpuDetectionParams& params,
+	Vector2& targetOut,
+	bool deduplicateFrames) {
 	if (!IsReady()) {
-		return false;
+		return GpuDetectStatus::NoNewFrame;
 	}
 
 	const ScanBounds clamped{
@@ -1133,21 +1201,26 @@ bool GpuColorDetectorDx12::Detect(const GpuDetectionParams& params, Vector2& tar
 	FrameContext& writeFrame = frames_[writeIndex];
 
 	if (writeFrame.submittedFenceValue != 0 && fence_->GetCompletedValue() < writeFrame.submittedFenceValue) {
-		return TryConsumeResult(frames_[readIndex], params, targetOut);
+		return TryConsumeResult(frames_[readIndex], targetOut, deduplicateFrames);
+	}
+
+	if (clamped.minX >= clamped.maxX || clamped.minY >= clamped.maxY) {
+		const GpuDetectStatus pending = TryConsumeResult(frames_[readIndex], targetOut, deduplicateFrames);
+		return (pending != GpuDetectStatus::NoNewFrame) ? pending : GpuDetectStatus::NewMiss;
 	}
 
 	if (!CaptureFrameToTexture()) {
-		return TryConsumeResult(frames_[readIndex], params, targetOut);
+		return TryConsumeResult(frames_[readIndex], targetOut, deduplicateFrames);
 	}
 	if (!WaitForCapturedFrame()) {
-		return false;
+		return GpuDetectStatus::NoNewFrame;
 	}
 
 	if (FAILED(writeFrame.allocator->Reset())) {
-		return false;
+		return GpuDetectStatus::NoNewFrame;
 	}
 	if (FAILED(commandList_->Reset(writeFrame.allocator.Get(), nullptr))) {
-		return false;
+		return GpuDetectStatus::NoNewFrame;
 	}
 
 	ID3D12DescriptorHeap* heaps[] = { descriptorHeap_.Get() };
@@ -1156,6 +1229,13 @@ bool GpuColorDetectorDx12::Detect(const GpuDetectionParams& params, Vector2& tar
 
 	Transition(commandList_.Get(), captureTexture_.Get(), captureTextureState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 	captureTextureState_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+	const std::uint32_t startGroupX = static_cast<std::uint32_t>(clamped.minX / 16);
+	const std::uint32_t startGroupY = static_cast<std::uint32_t>(clamped.minY / 16);
+	const std::uint32_t endGroupX = static_cast<std::uint32_t>((clamped.maxX + 15) / 16);
+	const std::uint32_t endGroupY = static_cast<std::uint32_t>((clamped.maxY + 15) / 16);
+	const std::uint32_t dispatchGroupsX = (std::max)(1u, endGroupX - startGroupX);
+	const std::uint32_t dispatchGroupsY = (std::max)(1u, endGroupY - startGroupY);
 
 	ScanConstants scan{};
 	scan.width = static_cast<std::uint32_t>(width_);
@@ -1169,12 +1249,19 @@ bool GpuColorDetectorDx12::Detect(const GpuDetectionParams& params, Vector2& tar
 	scan.groupsX = static_cast<std::uint32_t>(groupsX_);
 	scan.wavesPerGroup = static_cast<std::uint32_t>(wavesPerGroup_);
 	scan.colorMode = static_cast<std::uint32_t>(params.colorMode);
+	scan.scoringMode = static_cast<std::uint32_t>(params.scoringMode);
+	scan.startGroupX = startGroupX;
+	scan.startGroupY = startGroupY;
+	scan.dispatchGroupsX = dispatchGroupsX;
+
+	writeFrame.centerX = params.centerX;
+	writeFrame.centerY = params.centerY;
 
 	commandList_->SetPipelineState(scanPso_.Get());
-	commandList_->SetComputeRoot32BitConstants(kRootParamConstants, 12, &scan, 0);
+	commandList_->SetComputeRoot32BitConstants(kRootParamConstants, 16, &scan, 0);
 	commandList_->SetComputeRootDescriptorTable(kRootParamSrvTable, GpuHandle(kSrvCaptureTexture));
 	commandList_->SetComputeRootDescriptorTable(kRootParamUavTable, GpuHandle(kUavWaveResults));
-	commandList_->Dispatch(static_cast<UINT>(groupsX_), static_cast<UINT>(groupsY_), 1);
+	commandList_->Dispatch(dispatchGroupsX, dispatchGroupsY, 1);
 
 	D3D12_RESOURCE_BARRIER uavBarrier{};
 	uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -1184,7 +1271,7 @@ bool GpuColorDetectorDx12::Detect(const GpuDetectionParams& params, Vector2& tar
 	Transition(commandList_.Get(), waveResultsBuffer_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
 	ReduceConstants reduce{};
-	reduce.candidateCount = static_cast<std::uint32_t>(groupsCount_ * wavesPerGroup_);
+	reduce.candidateCount = dispatchGroupsX * dispatchGroupsY * static_cast<std::uint32_t>(wavesPerGroup_);
 	commandList_->SetPipelineState(reducePso_.Get());
 	commandList_->SetComputeRoot32BitConstants(kRootParamConstants, 4, &reduce, 0);
 	commandList_->SetComputeRootDescriptorTable(kRootParamSrvTable, GpuHandle(kSrvWaveResults));
@@ -1217,11 +1304,11 @@ bool GpuColorDetectorDx12::Detect(const GpuDetectionParams& params, Vector2& tar
 	captureTextureState_ = D3D12_RESOURCE_STATE_COMMON;
 
 	if (!SubmitAndSignal(writeFrame)) {
-		return false;
+		return GpuDetectStatus::NoNewFrame;
 	}
 
 	currentFrameIndex_ = (currentFrameIndex_ + 1u) % kFramesInFlight;
-	return TryConsumeResult(frames_[currentFrameIndex_], params, targetOut);
+	return TryConsumeResult(frames_[currentFrameIndex_], targetOut, deduplicateFrames);
 }
 
 void GpuColorDetectorDx12::CloseFenceEvent() noexcept {
