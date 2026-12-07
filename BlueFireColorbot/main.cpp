@@ -24,7 +24,9 @@
 #include <ctime>
 #include <vector>
 #include <atomic>
+#include <cstdio>
 #include <filesystem>
+#include <mutex>
 #include <wrl/client.h>
 #include <thread>
 #include "interception.h"
@@ -40,8 +42,8 @@ using namespace std;
 //#define PROCESS_NAME L"VALORANT  " 
 //#define PROCESS_NAME L"Untitled - Paint" 
 //#define PROCESS_NAME L"aimlab_tb" 
-//#define PROCESS_NAME L"AimTrain" 
-#define PROCESS_NAME L"openVaim" 
+#define PROCESS_NAME L"AimTrain" 
+//#define PROCESS_NAME L"openVaim" 
 
 #define DEBUGDIR L"Test"
 
@@ -76,22 +78,21 @@ constexpr double kRadToDeg = 180.0 / kPi;
 constexpr double kDegToRad = kPi / 180.0;
 
 bool flickAim = false;
-bool recoilControl = false;
-bool overloadManualInputs = false;
 bool humanizer = false;
 int bezierJitter = 2;
 float fittsMultiplier = 150.0f;
 int bezierUpdateRate = 15;
+bool triggerBot = false;
+bool triggerBotOnly = false;
+int triggerHoldMs = 20;
+int triggerSleepMs = 100;
 bool isDebugging = false;
 int flickAimTime = 20;
 int checkingRangeSingleTarget = 20;
 float speed = 0.2f;
 int maxX = 600;
 int maxY = 300;
-//inline float recoilms = 0.2;
-bool recoil = false;
 
-bool showFovSelection = false;
 int trueX = maxX;
 int trueY = maxY;
 
@@ -104,15 +105,10 @@ int holdKey = VK_MENU;
 int targetColorIndex = 0;
 const char* targetColors[] = { "Purple", "Dark Red" };
 bool isHold = false;
-bool invertHold = false;
 bool testFull360 = false;
-bool modeSwitchingEnable = false;
 int offset[2] = {
 	0,5
 };
-
-int recoilOffset = 0;
-bool recoilControlStart = false;
 
 bool isZoomed = false;
 constexpr int kHoldKeyCount = 15;
@@ -172,6 +168,69 @@ ComPtr<IDXGIOutputDuplication> desktopDuplication;
 HWND game_window;
 std::atomic<bool> requestDebugCapture{ false };
 std::atomic<unsigned long long> captureCounter{ 0ULL };
+
+constexpr std::chrono::seconds kDebugCaptureDelay{ 5 };
+
+struct DebugCaptureState {
+	std::mutex mutex;
+	bool scheduled{ false };
+	bool capturing{ false };
+	std::chrono::steady_clock::time_point startedAt{};
+	std::chrono::steady_clock::time_point triggerAt{};
+};
+
+static DebugCaptureState debugCaptureState;
+
+static void ScheduleDebugCapture() {
+	const auto now = std::chrono::steady_clock::now();
+	std::lock_guard<std::mutex> lock(debugCaptureState.mutex);
+	debugCaptureState.scheduled = true;
+	debugCaptureState.capturing = false;
+	debugCaptureState.startedAt = now;
+	debugCaptureState.triggerAt = now + kDebugCaptureDelay;
+}
+
+static bool IsDebugCaptureDue() {
+	std::lock_guard<std::mutex> lock(debugCaptureState.mutex);
+	return debugCaptureState.scheduled && std::chrono::steady_clock::now() >= debugCaptureState.triggerAt;
+}
+
+static bool TryClaimDueDebugCapture() {
+	std::lock_guard<std::mutex> lock(debugCaptureState.mutex);
+	if (!debugCaptureState.scheduled || std::chrono::steady_clock::now() < debugCaptureState.triggerAt) {
+		return false;
+	}
+	debugCaptureState.scheduled = false;
+	debugCaptureState.capturing = true;
+	return true;
+}
+
+static void CompleteDebugCaptureAttempt(bool captured) {
+	if (!captured) {
+		cout << "Failed to capture frame. Ensure the target window is available." << endl;
+	}
+	requestDebugCapture.store(false, std::memory_order_relaxed);
+	std::lock_guard<std::mutex> lock(debugCaptureState.mutex);
+	debugCaptureState.capturing = false;
+}
+
+static void SleepWithDebugCaptureCheck(DWORD maxSleepMs) {
+	DWORD sleepMs = maxSleepMs;
+	{
+		std::lock_guard<std::mutex> lock(debugCaptureState.mutex);
+		if (debugCaptureState.scheduled) {
+			const auto remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+				debugCaptureState.triggerAt - std::chrono::steady_clock::now()).count();
+			if (remainingMs <= 0) {
+				return;
+			}
+			sleepMs = (std::min)(maxSleepMs, static_cast<DWORD>(remainingMs));
+		}
+	}
+	if (sleepMs > 0) {
+		Sleep(sleepMs);
+	}
+}
 RECT duplicationDesktopRect{ 0, 0, 0, 0 };
 
 colourbot::CpuDetector cpuDetector;
@@ -263,12 +322,93 @@ static void MoveMouse(int dx, int dy) {
 	InterceptionMouseStroke& mstroke = *(InterceptionMouseStroke*)&stroke;
 	mstroke.flags = 0;
 	mstroke.information = 0;
-	mstroke.x = dx + offset[0];
-	mstroke.y = dy + offset[1] + recoilOffset;
-	//if (isDebugging)
-	//	//logging::INFO("Cords: " + dx + ',' + dy);
-	//	cout << "Cords: x-" << dx << "y-" << dy << endl;
+	mstroke.x = dx;
+	mstroke.y = dy;
 	interception_send(context, device, &stroke, 1);
+}
+
+static void SendLeftClick(bool down) {
+	if (context == nullptr || device == 0) {
+		return;
+	}
+	InterceptionMouseStroke clickStroke{};
+	clickStroke.state = down
+		? INTERCEPTION_MOUSE_LEFT_BUTTON_DOWN
+		: INTERCEPTION_MOUSE_LEFT_BUTTON_UP;
+	clickStroke.flags = 0;
+	clickStroke.rolling = 0;
+	clickStroke.x = 0;
+	clickStroke.y = 0;
+	clickStroke.information = 0;
+	interception_send(context, device, reinterpret_cast<const InterceptionStroke*>(&clickStroke), 1);
+}
+
+struct TriggerBotState {
+	bool isHoldingClick{ false };
+	std::chrono::steady_clock::time_point releaseAt{};
+	std::chrono::steady_clock::time_point nextTriggerAt{};
+
+	void ReleaseIfHeld() noexcept {
+		if (isHoldingClick) {
+			SendLeftClick(false);
+			isHoldingClick = false;
+		}
+	}
+
+	void Reset() noexcept {
+		ReleaseIfHeld();
+		nextTriggerAt = std::chrono::steady_clock::time_point{};
+	}
+};
+
+static TriggerBotState triggerBotState;
+
+static void UpdateTriggerBot(int frameWidth, int frameHeight, std::uint64_t prevCaptureSeq) {
+	if (!triggerBot || !gpuDetectorDx12Available) {
+		triggerBotState.Reset();
+		return;
+	}
+
+	const auto now = std::chrono::steady_clock::now();
+	if (triggerBotState.isHoldingClick) {
+		if (now >= triggerBotState.releaseAt) {
+			SendLeftClick(false);
+			triggerBotState.isHoldingClick = false;
+			triggerBotState.nextTriggerAt = now + std::chrono::milliseconds((std::max)(0, triggerSleepMs));
+		}
+		return;
+	}
+
+	if (now < triggerBotState.nextTriggerAt) {
+		return;
+	}
+
+	constexpr int kTriggerBoxRadiusX = 6;
+	constexpr int kTriggerBoxRadiusY = 6;
+	const int halfWidth = frameWidth / 2;
+	const int halfHeight = frameHeight / 2;
+
+	colourbot::GpuDetectionParams triggerParams{};
+	triggerParams.bounds = MakeBounds(halfWidth, halfHeight, kTriggerBoxRadiusX, kTriggerBoxRadiusY, frameWidth, frameHeight);
+	triggerParams.centerX = halfWidth;
+	triggerParams.centerY = halfHeight;
+	triggerParams.colorMode = static_cast<colourbot::TargetColor>(targetColorIndex);
+	triggerParams.scoringMode = colourbot::GpuScoringMode::Closest;
+
+	const bool needsNewCapture = (gpuDetectorDx12.CaptureSequence() == prevCaptureSeq);
+	Vector2 triggerTarget{};
+	if (gpuDetectorDx12.DetectInstant(triggerParams, triggerTarget, needsNewCapture) == colourbot::GpuDetectStatus::NewTarget) {
+		const int holdDurationMs = (std::max)(0, triggerHoldMs);
+		SendLeftClick(true);
+		if (holdDurationMs > 0) {
+			triggerBotState.isHoldingClick = true;
+			triggerBotState.releaseAt = now + std::chrono::milliseconds(holdDurationMs);
+		}
+		else {
+			SendLeftClick(false);
+			triggerBotState.nextTriggerAt = now + std::chrono::milliseconds((std::max)(0, triggerSleepMs));
+		}
+	}
 }
 
 using PixelBuffer = const std::uint8_t*;
@@ -304,69 +444,22 @@ static int GetCoordsY(int delta, int total) {
 	return static_cast<int>((Full360() * degrees) / 360);
 }
 
-std::chrono::high_resolution_clock::time_point timerStart;
-long long timeDiff;
-
 static std::chrono::high_resolution_clock::time_point lastCallTime;
 static std::chrono::high_resolution_clock::time_point bezierStart;
 static bool bezierActive = false;
 static float bezierMT = 0.0f;
 
+static void ResetHumanizer() noexcept {
+	bezierActive = false;
+}
+
 static void MoveMouseFromScreenPosition(Vector2 front, int height, int width) {
 	SetIsZoomed();
 
-	if (overloadManualInputs && GetAsyncKeyState(VK_LBUTTON))
-	{
-		return;
-	}
-
-	int moveX = GetCoordsX(front.x, width);
-	int moveY = GetCoordsY(front.y, height);
-
-	if (recoilControl && GetAsyncKeyState(VK_LBUTTON))
-	{
-		if (!recoilControlStart)
-		{
-			recoilControlStart = true;
-			timerStart = std::chrono::high_resolution_clock::now();
-			timeDiff = 0;
-			recoilOffset = 0;
-		}
-		else if (recoilOffset < 7)
-		{
-			auto end = std::chrono::high_resolution_clock::now();
-			timeDiff = std::chrono::duration_cast<std::chrono::milliseconds>(end - timerStart).count();
-			if (timeDiff > 150)
-			{
-				recoilOffset = static_cast<int>((timeDiff - 150) / 50);
-
-				if (recoilOffset > 6)
-				{
-					return;
-				}
-
-				if (abs(moveX) < 2)
-					moveX = 0;
-
-				if (abs(moveY) < 2)
-					moveY = 0;
-			}
-			//if (isDebugging)
-				//logging::INFO( "timeDiff: " + timeDiff + ' ' + recoilOffset);
-				//cout << "Time: " << timeDiff << "ms " << recoilOffset << endl;
-			//timerStart = std::chrono::high_resolution_clock::now();
-		}
-		else
-		{
-			return;
-		}
-	}
-	else
-	{
-		recoilControlStart = false;
-		recoilOffset = 0;
-	}
-
+	const int targetX = front.x + offset[0];
+	const int targetY = front.y + offset[1];
+	int moveX = GetCoordsX(targetX, width);
+	int moveY = GetCoordsY(targetY, height);
 
 	int finalX = 0, finalY = 0;
 
@@ -438,13 +531,15 @@ static void MoveMouseFromScreenPosition(Vector2 front, int height, int width) {
 	}
 
 	if (flickAim && !humanizer) {
-		MoveMouse(finalX, finalY);
+		if (finalX != 0 || finalY != 0) {
+			MoveMouse(finalX, finalY);
+		}
 		Sleep(flickAimTime);
 
 		trueX = onTargetLockX;
 		trueY = onTargetLockY;
 	}
-	else {
+	else if (finalX != 0 || finalY != 0) {
 		MoveMouse(finalX, finalY);
 	}
 }
@@ -851,22 +946,23 @@ static bool ScreenGrab(bool runTargeting) {
 	const int frameHeight = static_cast<int>(desc.Height);
 	const int halfWidth = frameWidth / 2;
 	const int halfHeight = frameHeight / 2;
-	if (!flickAim) {
+	if (!flickAim || humanizer) {
 		trueX = maxX;
 		trueY = maxY;
 	} else {
 		trueX = (std::min)(trueX, maxX);
 		trueY = (std::min)(trueY, maxY);
 	}
+	const bool runAimbot = runTargeting && !(triggerBot && triggerBotOnly);
 	const bool wantsGpuDetection =
-		runTargeting &&
+		runAimbot &&
 		(currentSortingMethod == SortingMethod::GpuFast ||
 		 currentSortingMethod == SortingMethod::GpuTargetPriority ||
 		 currentSortingMethod == SortingMethod::ProgressiveTrack) &&
 		gpuDetectorDx12Available;
 	const bool debugCaptureRequested = requestDebugCapture.load(std::memory_order_relaxed);
 	const bool needsDx11FrameCapture =
-		(!wantsGpuDetection) ||
+		(runAimbot && !wantsGpuDetection) ||
 		(!runTargeting) ||
 		isDebugging ||
 		debugCaptureRequested;
@@ -899,6 +995,7 @@ static bool ScreenGrab(bool runTargeting) {
 
 	bool usedGpuDetection = false;
 	bool targetFound = false;
+	const std::uint64_t prevGpuCaptureSeq = gpuDetectorDx12.CaptureSequence();
 	auto detectionStart = std::chrono::high_resolution_clock::now();
 
 	if (wantsGpuDetection) {
@@ -972,7 +1069,7 @@ static bool ScreenGrab(bool runTargeting) {
 		usedGpuDetection = true;
 	}
 
-	const bool needsCpuMap = (runTargeting && !usedGpuDetection) ||
+	const bool needsCpuMap = (runAimbot && !usedGpuDetection) ||
 		isDebugging ||
 		debugCaptureRequested;
 
@@ -987,7 +1084,7 @@ static bool ScreenGrab(bool runTargeting) {
 		const auto* data = static_cast<const std::uint8_t*>(mapped.pData);
 		const int rowPitch = static_cast<int>(mapped.RowPitch);
 
-		if (runTargeting && !usedGpuDetection) {
+		if (runAimbot && !usedGpuDetection) {
 			if (currentSortingMethod == SortingMethod::GpuFast) {
 				Vector2 fallbackTarget{};
 				targetFound = cpuDetector.CustomPriority(data, frameHeight, frameWidth, rowPitch, trueX, trueY, static_cast<colourbot::TargetColor>(targetColorIndex), fallbackTarget);
@@ -1002,6 +1099,10 @@ static bool ScreenGrab(bool runTargeting) {
 
 		TrySaveCapture(data, frameHeight, frameWidth, rowPitch);
 		lImmediateContext->Unmap(frameCopyTexture.Get(), 0);
+	}
+
+	if (runTargeting) {
+		UpdateTriggerBot(frameWidth, frameHeight, prevGpuCaptureSeq);
 	}
 
 	if (runTargeting && isDebugging) {
@@ -1038,7 +1139,7 @@ static bool ScreenGrab(bool runTargeting) {
 		}
 	}
 
-	if (runTargeting && !targetFound && flickAim)
+	if (runAimbot && !targetFound && flickAim && !humanizer)
 	{
 		trueX = maxX;
 		trueY = maxY;
@@ -1051,52 +1152,85 @@ bool isRunning = false;
 bool isReallyRunning = false;
 
 static void ScreenGrabMain() {
+	bool toggleActive = false;
+	bool wasToggleKeyDown = false;
+	bool prevIsHold = isHold;
+
 	while (true) {
 		bool shouldRun = false;
 		if (isRunning) {
-			if (isHold) {
-				shouldRun = (GetKeyState(holdKey) & 0x8000);
-				if (invertHold) shouldRun = !shouldRun;
-			}
-			else {
-				shouldRun = (GetKeyState(holdKey) == 1);
+			if (isHold != prevIsHold) {
+				toggleActive = false;
+				wasToggleKeyDown = false;
+				prevIsHold = isHold;
 			}
 
-			if (shouldRun) {
-				if (testFull360) {
-					int remaining = full360;
-					int step = (remaining > 0) ? 60 : -60;
-					while (std::abs(remaining) > 0 && testFull360) {
-						int currentStep = (std::abs(remaining) < std::abs(step)) ? remaining : step;
-						MoveMouse(currentStep, 0);
-						remaining -= currentStep;
-						Sleep(2);
-					}
-					Sleep(1000);
+			const bool keyDown = (GetAsyncKeyState(holdKey) & 0x8000) != 0;
+			if (isHold) {
+				shouldRun = keyDown;
+			}
+			else {
+				if (keyDown && !wasToggleKeyDown) {
+					toggleActive = !toggleActive;
 				}
-				else {
-					ScreenGrab(true);
+				wasToggleKeyDown = keyDown;
+				shouldRun = toggleActive;
+			}
+		}
+		else {
+			toggleActive = false;
+			wasToggleKeyDown = false;
+		}
+		isReallyRunning = shouldRun;
+
+		const bool debugCaptureDue = TryClaimDueDebugCapture();
+		if (debugCaptureDue) {
+			requestDebugCapture.store(true, std::memory_order_relaxed);
+		}
+
+		const bool runActiveLoop = isRunning && shouldRun;
+		if (debugCaptureDue && (!runActiveLoop || testFull360)) {
+			CompleteDebugCaptureAttempt(ScreenGrab(false));
+		}
+
+		if (runActiveLoop) {
+			if (testFull360) {
+				triggerBotState.Reset();
+				int remaining = full360;
+				int step = (remaining > 0) ? 60 : -60;
+				while (std::abs(remaining) > 0 && testFull360) {
+					int currentStep = (std::abs(remaining) < std::abs(step)) ? remaining : step;
+					MoveMouse(currentStep, 0);
+					remaining -= currentStep;
+					Sleep(2);
+				}
+				for (int waited = 0; waited < 1000 && testFull360 && !IsDebugCaptureDue(); waited += 10) {
+					Sleep(10);
 				}
 			}
 			else {
-				Sleep(10);
-				//if (flickAim)
-				//{
+				const bool captured = ScreenGrab(true);
+				if (debugCaptureDue) {
+					CompleteDebugCaptureAttempt(captured);
+				}
+			}
+		}
+		else {
+			triggerBotState.Reset();
+			ResetHumanizer();
+			if (isRunning) {
 				trueX = maxX;
 				trueY = maxY;
-				//}
-				/*if (isDebugging)
-					system("cls");*/
 				cpuDetector.ResetSingleTarget();
 				cpuDetector.ResetProgressiveTrack();
 				gpuTargetPriority.Reset();
 				gpuDetectorDx12.ResetTracking();
+				SleepWithDebugCaptureCheck(10);
+			}
+			else {
+				SleepWithDebugCaptureCheck(100);
 			}
 		}
-		else {
-			Sleep(100);
-		}
-		isReallyRunning = shouldRun;
 	}
 }
 
@@ -1108,7 +1242,8 @@ void UpdateSortingMethod(int id) {
 	cpuDetector.ResetProgressiveTrack();
 	gpuTargetPriority.Reset();
 	gpuDetectorDx12.ResetTracking();
-	switch (id % 6)
+	sortingCounter = ((id % 6) + 6) % 6;
+	switch (sortingCounter)
 	{
 	case 0:
 		currentSortingMethod = SortingMethod::CustomPriority;
@@ -1155,44 +1290,45 @@ static bool ReadConfig() {
 	config.flickAimTime = flickAimTime;
 	config.full360 = full360;
 	config.sortingCounter = sortingCounter;
+	config.checkingRangeSingleTarget = checkingRangeSingleTarget;
 	config.holdKey = holdKey;
 	config.isHold = isHold;
-	config.invertHold = invertHold;
-	config.recoilControl = recoilControl;
-	config.overloadManualInputs = overloadManualInputs;
 	config.humanizer = humanizer;
 	config.bezierJitter = bezierJitter;
 	config.fittsMultiplier = fittsMultiplier;
 	config.bezierUpdateRate = bezierUpdateRate;
+	config.triggerBot = triggerBot;
+	config.triggerBotOnly = triggerBotOnly;
+	config.triggerHoldMs = triggerHoldMs;
+	config.triggerSleepMs = triggerSleepMs;
 
 	if (!colourbot::LoadConfigFile("config.txt", config)) {
 		return false;
 	}
 
-	speed = config.speed;
-	maxX = config.maxX;
-	maxY = config.maxY;
+	speed = std::clamp(config.speed, 0.0f, 1.0f);
+	maxX = (std::max)(50, config.maxX);
+	maxY = (std::max)(50, config.maxY);
 	trueX = maxX;
 	trueY = maxY;
 	offset[0] = config.offset[0];
 	offset[1] = config.offset[1];
 	flickAim = config.flickAim;
-	flickAimTime = config.flickAimTime;
+	flickAimTime = (std::max)(0, config.flickAimTime);
 	full360 = config.full360;
-	sortingCounter = config.sortingCounter;
+	sortingCounter = ((config.sortingCounter % 6) + 6) % 6;
+	checkingRangeSingleTarget = (std::max)(1, config.checkingRangeSingleTarget);
 	holdKey = config.holdKey;
 	isHold = config.isHold;
-	invertHold = config.invertHold;
-	recoilControl = config.recoilControl;
-	overloadManualInputs = config.overloadManualInputs;
 	humanizer = config.humanizer;
-	bezierJitter = config.bezierJitter;
-	fittsMultiplier = config.fittsMultiplier;
-	bezierUpdateRate = config.bezierUpdateRate;
-	if (bezierJitter < 0) bezierJitter = 2;
-	if (fittsMultiplier <= 0.0f) fittsMultiplier = 150.0f;
-	if (bezierUpdateRate <= 0) bezierUpdateRate = 15;
-	targetColorIndex = static_cast<int>(config.targetColor);
+	bezierJitter = std::clamp(config.bezierJitter, 0, 10);
+	fittsMultiplier = (config.fittsMultiplier <= 0.0f) ? 150.0f : std::clamp(config.fittsMultiplier, 50.0f, 500.0f);
+	bezierUpdateRate = (config.bezierUpdateRate <= 0) ? 15 : std::clamp(config.bezierUpdateRate, 1, 100);
+	targetColorIndex = std::clamp(static_cast<int>(config.targetColor), 0, 1);
+	triggerBot = config.triggerBot;
+	triggerBotOnly = config.triggerBotOnly;
+	triggerHoldMs = (std::max)(0, config.triggerHoldMs);
+	triggerSleepMs = (std::max)(0, config.triggerSleepMs);
 	return true;
 }
 
@@ -1206,22 +1342,67 @@ static void SaveConfig() {
 	config.flickAimTime = flickAimTime;
 	config.full360 = full360;
 	config.sortingCounter = sortingCounter;
+	config.checkingRangeSingleTarget = checkingRangeSingleTarget;
 	config.holdKey = holdKey;
 	config.isHold = isHold;
-	config.invertHold = invertHold;
-	config.recoilControl = recoilControl;
-	config.overloadManualInputs = overloadManualInputs;
 	config.humanizer = humanizer;
 	config.bezierJitter = bezierJitter;
 	config.fittsMultiplier = fittsMultiplier;
 	config.bezierUpdateRate = bezierUpdateRate;
 	config.targetColor = static_cast<colourbot::TargetColor>(targetColorIndex);
+	config.triggerBot = triggerBot;
+	config.triggerBotOnly = triggerBotOnly;
+	config.triggerHoldMs = triggerHoldMs;
+	config.triggerSleepMs = triggerSleepMs;
 
 	if (!colourbot::SaveConfigFile("config.txt", config, holdKeyIndex, holdKeysCodes, kHoldKeyCount)) {
 		cout << "Failed to save config" << endl;
 		return;
 	}
 	cout << "Saved config" << endl;
+}
+
+static void RenderCaptureScreenGrabControl() {
+	const ImVec2 labelSize = ImGui::CalcTextSize("Capture ScreenGrab");
+	const ImGuiStyle& style = ImGui::GetStyle();
+	const ImVec2 controlSize(
+		labelSize.x + style.FramePadding.x * 2.0f,
+		labelSize.y + style.FramePadding.y * 2.0f);
+
+	bool active = false;
+	bool scheduled = false;
+	std::chrono::steady_clock::time_point startedAt{};
+	std::chrono::steady_clock::time_point triggerAt{};
+	{
+		std::lock_guard<std::mutex> lock(debugCaptureState.mutex);
+		scheduled = debugCaptureState.scheduled;
+		active = debugCaptureState.scheduled || debugCaptureState.capturing;
+		startedAt = debugCaptureState.startedAt;
+		triggerAt = debugCaptureState.triggerAt;
+	}
+
+	if (!active) {
+		if (ImGui::Button("Capture ScreenGrab", controlSize)) {
+			ScheduleDebugCapture();
+		}
+		return;
+	}
+
+	float progress = 1.0f;
+	char overlay[32]{};
+	const auto now = std::chrono::steady_clock::now();
+	if (scheduled && now < triggerAt) {
+		constexpr float kTotalSeconds = static_cast<float>(kDebugCaptureDelay.count());
+		const float elapsed = std::chrono::duration<float>(now - startedAt).count();
+		const float remaining = std::chrono::duration<float>(triggerAt - now).count();
+		progress = std::clamp(elapsed / kTotalSeconds, 0.0f, 1.0f);
+		std::snprintf(overlay, sizeof(overlay), "Capturing %.1fs", (std::max)(0.0f, remaining));
+	}
+	else {
+		std::snprintf(overlay, sizeof(overlay), "Capturing...");
+	}
+
+	ImGui::ProgressBar(progress, controlSize, overlay);
 }
 
 // Main code
@@ -1240,6 +1421,12 @@ int main(int, char**)
 		cin.get();
 		return -1;
 	}
+	const int maxAllowedX = (std::max)(50, static_cast<int>(width / 2));
+	const int maxAllowedY = (std::max)(50, static_cast<int>(height / 2));
+	maxX = std::clamp(maxX, 50, maxAllowedX);
+	maxY = std::clamp(maxY, 50, maxAllowedY);
+	trueX = maxX;
+	trueY = maxY;
 	thread t1(ScreenGrabMain);
 	t1.detach();
 
@@ -1251,7 +1438,7 @@ int main(int, char**)
 	WNDCLASSEX wc = { sizeof(WNDCLASSEX), CS_CLASSDC, WndProc, 0L, 0L, GetModuleHandle(NULL), NULL, NULL, NULL, NULL, _T("ImGui Example"), NULL };
 	::RegisterClassEx(&wc);
 
-	HWND hwnd = ::CreateWindow(wc.lpszClassName, _T("LABADABA dub dub's"), WS_OVERLAPPEDWINDOW, 0, 0, 400, 500, NULL, NULL, wc.hInstance, NULL);
+	HWND hwnd = ::CreateWindow(wc.lpszClassName, _T("LABADABA dub dub's"), WS_OVERLAPPEDWINDOW, 0, 0, 440, 580, NULL, NULL, wc.hInstance, NULL);
 
 
 	HICON hIcon = LoadIcon(wc.hInstance, MAKEINTRESOURCE(MAINICON));
@@ -1311,12 +1498,12 @@ int main(int, char**)
 		ImGui_ImplDX9_NewFrame();
 		ImGui_ImplWin32_NewFrame();
 		ImGui::NewFrame();
-		auto flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings;
+		auto flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings;
 
 		{
 
 			ImGui::SetNextWindowPos(ImVec2(0, 0));
-			ImGui::SetNextWindowSize(ImVec2(400, 580), 0);
+			ImGui::SetNextWindowSize(io.DisplaySize, 0);
 			ImGui::Begin("Settings", 0, flags);
 
 			ImGui::Text("Setting");
@@ -1327,7 +1514,7 @@ int main(int, char**)
 			if (testFull360) {
 				ImGui::InputInt("Full360", &full360);
 
-				if (holdKeyIndex > 0) {
+				if (holdKeyIndex >= 0) {
 					ImGui::Text("Testing Full360: configure so it turns 360 degrees\nwhen pressing [%s]\n(Dummy FPS default sens 1.0 = ~2856 counts)", holdKeys[holdKeyIndex]);
 				}
 				else {
@@ -1336,67 +1523,49 @@ int main(int, char**)
 			}
 			else {
 				ImGui::SliderFloat("Speed", &speed, 0.0f, 1.0f);
-				//ImGui::InputFloat("Speed", &speed, 0.0f, 1.0f);
-				ImGui::Checkbox("FOV", &showFovSelection);
-				if (showFovSelection) {
-					ImGui::SliderInt("FovX", &maxX, 50, width / 2);
-					ImGui::SliderInt("FovY", &maxY, 50, height / 2);
-				}
+				ImGui::SliderInt("FovX", &maxX, 50, (std::max)(50, static_cast<int>(width / 2)));
+				ImGui::SliderInt("FovY", &maxY, 50, (std::max)(50, static_cast<int>(height / 2)));
 				ImGui::InputInt2("Offset XY", offset);
 				ImGui::InputInt("Full360", &full360);
-				ImGui::Text("Flick Aimbot");
 				ImGui::Checkbox("Flick", &flickAim);
-				ImGui::InputInt("Flick Update ms", &flickAimTime);
-				ImGui::InputInt("Range to update", &checkingRangeSingleTarget);
-				ImGui::Checkbox("Recoil Control", &recoilControl);
-				//ImGui::Text("Recol New Method");
-				ImGui::Checkbox("Recoil New Method", &recoil);
-				ImGui::Checkbox("Overload Manual Inputs", &overloadManualInputs);
+				if (flickAim && !humanizer) {
+					ImGui::InputInt("Flick Update ms", &flickAimTime);
+					flickAimTime = (std::max)(0, flickAimTime);
+				}
+				if (currentSortingMethod == SortingMethod::SingleTargetPriority ||
+					currentSortingMethod == SortingMethod::GpuTargetPriority) {
+					ImGui::InputInt("Range to update", &checkingRangeSingleTarget);
+					checkingRangeSingleTarget = (std::max)(1, checkingRangeSingleTarget);
+				}
 				ImGui::Checkbox("Bezier Humanizer", &humanizer);
 				if (humanizer) {
 					ImGui::SliderInt("Jitter Pixels", &bezierJitter, 0, 10);
 					ImGui::SliderFloat("Fitts Multiplier", &fittsMultiplier, 50.0f, 500.0f, "%.1f");
 					ImGui::SliderInt("Update Rate (ms)", &bezierUpdateRate, 1, 100);
 				}
-				ImGui::Checkbox("Mode Switch", &modeSwitchingEnable);
-
-				if (isRunning && modeSwitchingEnable)
-				{
-					if (GetKeyState(VK_MENU) == 1)
-					{
-						if (!flickAim)
-							Beep(523, 200);
-						flickAim = true;
-					}
-					else
-					{
-						if (flickAim)
-						{
-							Beep(223, 100);
-							Beep(223, 100);
-						}
-						flickAim = false;
-					}
-					Sleep(20);
+				ImGui::Checkbox("Trigger Bot (GPU)", &triggerBot);
+				if (!gpuDetectorDx12Available) {
+					ImGui::SameLine();
+					ImGui::TextDisabled("(DX12 GPU unavailable)");
 				}
-
-				if (flickAimTime < 0) {
-					flickAimTime = 0;
+				if (triggerBot) {
+					ImGui::Checkbox("Trigger Bot Only", &triggerBotOnly);
+					ImGui::InputInt("Left Click Hold (ms)", &triggerHoldMs);
+					triggerHoldMs = (std::max)(0, triggerHoldMs);
+					ImGui::InputInt("Trigger Sleep (ms)", &triggerSleepMs);
+					triggerSleepMs = (std::max)(0, triggerSleepMs);
 				}
 			}
 
 			ImGui::Text("Input Settings");
 			ImGui::Checkbox("Hold", &isHold);
-			/*if(isHold) {
-				ImGui::Checkbox("Invert Hold", &invertHold);
-			}*/
 
-			if (holdKeyIndex > 0) {
+			if (holdKeyIndex >= 0) {
 				ImGui::Combo(isHold ? "Hold key" : "Toggle Key", &holdKeyIndex, holdKeys, kHoldKeyCount);
 				holdKey = holdKeysCodes[holdKeyIndex];
 			}
 			else {
-				ImGui::TextColored(ImVec4(0.4f, 0, 1, 1), "Custom key used: 0x%llX", holdKey);
+				ImGui::TextColored(ImVec4(0.4f, 0, 1, 1), "Custom key used: 0x%X", static_cast<unsigned int>(holdKey));
 			}
 
 			if (!testFull360) {
@@ -1420,15 +1589,7 @@ int main(int, char**)
 				SaveConfig();
 			}
 			ImGui::SameLine();
-			if (ImGui::Button("Capture ScreenGrab")) {
-				requestDebugCapture.store(true, std::memory_order_relaxed);
-				if (!isRunning) {
-					if (!ScreenGrab(false)) {
-						requestDebugCapture.store(false, std::memory_order_relaxed);
-						cout << "Failed to capture frame. Ensure the target window is available." << endl;
-					}
-				}
-			}
+			RenderCaptureScreenGrabControl();
 			ImGui::SameLine();
 			if (ImGui::Button(isRunning ? "Stop colorbot" : "Start colorbot")) {
 				isRunning = !isRunning;

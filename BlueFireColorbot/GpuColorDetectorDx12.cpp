@@ -380,6 +380,7 @@ bool GpuColorDetectorDx12::Initialize(int width, int height, HWND gameWindow) {
 	currentFrameIndex_ = 0;
 	nextFenceValue_ = 1;
 	lastConsumedFenceValue_ = 0;
+	captureSequence_ = 0;
 
 	if (!CreateDeviceAndQueue()) {
 		return false;
@@ -439,6 +440,9 @@ bool GpuColorDetectorDx12::IsReady() const noexcept {
 		if (frame.allocator == nullptr || frame.readbackBuffer == nullptr || frame.mappedReadback == nullptr) {
 			return false;
 		}
+	}
+	if (triggerFrame_.allocator == nullptr || triggerFrame_.readbackBuffer == nullptr || triggerFrame_.mappedReadback == nullptr) {
+		return false;
 	}
 
 	return true;
@@ -630,6 +634,9 @@ bool GpuColorDetectorDx12::CreateCommandObjects() {
 			return false;
 		}
 	}
+	if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&triggerFrame_.allocator)))) {
+		return false;
+	}
 
 	if (FAILED(device_->CreateCommandList(
 		0,
@@ -779,7 +786,7 @@ bool GpuColorDetectorDx12::CreateResources() {
 	D3D12_RESOURCE_DESC readbackDesc = finalDesc;
 	readbackDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
-	for (auto& frame : frames_) {
+	auto initReadbackFrame = [this, &readbackHeap, &readbackDesc](FrameContext& frame) -> bool {
 		if (FAILED(device_->CreateCommittedResource(
 			&readbackHeap,
 			D3D12_HEAP_FLAG_NONE,
@@ -795,6 +802,16 @@ bool GpuColorDetectorDx12::CreateResources() {
 			return false;
 		}
 		frame.mappedReadback = static_cast<GroupResult*>(mapped);
+		return true;
+	};
+
+	for (auto& frame : frames_) {
+		if (!initReadbackFrame(frame)) {
+			return false;
+		}
+	}
+	if (!initReadbackFrame(triggerFrame_)) {
+		return false;
 	}
 
 	D3D12_SHADER_RESOURCE_VIEW_DESC captureSrv{};
@@ -1159,12 +1176,175 @@ bool GpuColorDetectorDx12::CaptureFrameToTexture() {
 			return false;
 		}
 		capture_->context11->Flush();
+		++captureSequence_;
 		return true;
 	} catch (const winrt::hresult_error&) {
 		return false;
 	}
 
 	return false;
+}
+
+std::uint64_t GpuColorDetectorDx12::CaptureSequence() const noexcept {
+	return captureSequence_;
+}
+
+bool GpuColorDetectorDx12::WaitForFenceValue(std::uint64_t fenceValue) {
+	if (fenceValue == 0) {
+		return true;
+	}
+	if (fence_->GetCompletedValue() >= fenceValue) {
+		return true;
+	}
+	if (fenceEvent_ == nullptr) {
+		return false;
+	}
+	if (FAILED(fence_->SetEventOnCompletion(fenceValue, fenceEvent_))) {
+		return false;
+	}
+	return WaitForSingleObject(fenceEvent_, INFINITE) == WAIT_OBJECT_0;
+}
+
+bool GpuColorDetectorDx12::RecordAndSubmitScan(
+	FrameContext& frame,
+	const ScanBounds& clamped,
+	const GpuDetectionParams& params) {
+	if (FAILED(frame.allocator->Reset())) {
+		return false;
+	}
+	if (FAILED(commandList_->Reset(frame.allocator.Get(), nullptr))) {
+		return false;
+	}
+
+	ID3D12DescriptorHeap* heaps[] = { descriptorHeap_.Get() };
+	commandList_->SetDescriptorHeaps(1, heaps);
+	commandList_->SetComputeRootSignature(rootSignature_.Get());
+
+	Transition(commandList_.Get(), captureTexture_.Get(), captureTextureState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+	captureTextureState_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+	const std::uint32_t startGroupX = static_cast<std::uint32_t>(clamped.minX / 16);
+	const std::uint32_t startGroupY = static_cast<std::uint32_t>(clamped.minY / 16);
+	const std::uint32_t endGroupX = static_cast<std::uint32_t>((clamped.maxX + 15) / 16);
+	const std::uint32_t endGroupY = static_cast<std::uint32_t>((clamped.maxY + 15) / 16);
+	const std::uint32_t dispatchGroupsX = (std::max)(1u, endGroupX - startGroupX);
+	const std::uint32_t dispatchGroupsY = (std::max)(1u, endGroupY - startGroupY);
+
+	ScanConstants scan{};
+	scan.width = static_cast<std::uint32_t>(width_);
+	scan.height = static_cast<std::uint32_t>(height_);
+	scan.minX = static_cast<std::uint32_t>(clamped.minX);
+	scan.maxX = static_cast<std::uint32_t>(clamped.maxX);
+	scan.minY = static_cast<std::uint32_t>(clamped.minY);
+	scan.maxY = static_cast<std::uint32_t>(clamped.maxY);
+	scan.centerX = static_cast<std::uint32_t>(params.centerX);
+	scan.centerY = static_cast<std::uint32_t>(params.centerY);
+	scan.groupsX = static_cast<std::uint32_t>(groupsX_);
+	scan.wavesPerGroup = static_cast<std::uint32_t>(wavesPerGroup_);
+	scan.colorMode = static_cast<std::uint32_t>(params.colorMode);
+	scan.scoringMode = static_cast<std::uint32_t>(params.scoringMode);
+	scan.startGroupX = startGroupX;
+	scan.startGroupY = startGroupY;
+	scan.dispatchGroupsX = dispatchGroupsX;
+
+	frame.centerX = params.centerX;
+	frame.centerY = params.centerY;
+
+	commandList_->SetPipelineState(scanPso_.Get());
+	commandList_->SetComputeRoot32BitConstants(kRootParamConstants, 16, &scan, 0);
+	commandList_->SetComputeRootDescriptorTable(kRootParamSrvTable, GpuHandle(kSrvCaptureTexture));
+	commandList_->SetComputeRootDescriptorTable(kRootParamUavTable, GpuHandle(kUavWaveResults));
+	commandList_->Dispatch(dispatchGroupsX, dispatchGroupsY, 1);
+
+	D3D12_RESOURCE_BARRIER uavBarrier{};
+	uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+	uavBarrier.UAV.pResource = waveResultsBuffer_.Get();
+	commandList_->ResourceBarrier(1, &uavBarrier);
+
+	Transition(commandList_.Get(), waveResultsBuffer_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+	ReduceConstants reduce{};
+	reduce.candidateCount = dispatchGroupsX * dispatchGroupsY * static_cast<std::uint32_t>(wavesPerGroup_);
+	commandList_->SetPipelineState(reducePso_.Get());
+	commandList_->SetComputeRoot32BitConstants(kRootParamConstants, 4, &reduce, 0);
+	commandList_->SetComputeRootDescriptorTable(kRootParamSrvTable, GpuHandle(kSrvWaveResults));
+	commandList_->SetComputeRootDescriptorTable(kRootParamUavTable, GpuHandle(kUavStage2));
+	commandList_->Dispatch(1, 1, 1);
+
+	uavBarrier.UAV.pResource = stage2Buffer_.Get();
+	commandList_->ResourceBarrier(1, &uavBarrier);
+
+	Transition(commandList_.Get(), stage2Buffer_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+	FinalConstants finalConstants{};
+	finalConstants.stageCount = static_cast<std::uint32_t>(wavesPerGroup_);
+	commandList_->SetPipelineState(finalPso_.Get());
+	commandList_->SetComputeRoot32BitConstants(kRootParamConstants, 4, &finalConstants, 0);
+	commandList_->SetComputeRootDescriptorTable(kRootParamSrvTable, GpuHandle(kSrvStage2));
+	commandList_->SetComputeRootDescriptorTable(kRootParamUavTable, GpuHandle(kUavFinalResult));
+	commandList_->Dispatch(1, 1, 1);
+
+	uavBarrier.UAV.pResource = finalResultBuffer_.Get();
+	commandList_->ResourceBarrier(1, &uavBarrier);
+
+	Transition(commandList_.Get(), finalResultBuffer_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+	commandList_->CopyBufferRegion(frame.readbackBuffer.Get(), 0, finalResultBuffer_.Get(), 0, sizeof(GroupResult));
+	Transition(commandList_.Get(), finalResultBuffer_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+	Transition(commandList_.Get(), waveResultsBuffer_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	Transition(commandList_.Get(), stage2Buffer_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	Transition(commandList_.Get(), captureTexture_.Get(), captureTextureState_, D3D12_RESOURCE_STATE_COMMON);
+	captureTextureState_ = D3D12_RESOURCE_STATE_COMMON;
+
+	return SubmitAndSignal(frame);
+}
+
+GpuDetectStatus GpuColorDetectorDx12::DetectInstant(
+	const GpuDetectionParams& params,
+	Vector2& targetOut,
+	bool captureNewFrame) {
+	if (!IsReady()) {
+		return GpuDetectStatus::NoNewFrame;
+	}
+
+	const ScanBounds clamped{
+		(std::max)(0, params.bounds.minX),
+		(std::min)(width_, params.bounds.maxX),
+		(std::max)(0, params.bounds.minY),
+		(std::min)(height_, params.bounds.maxY)
+	};
+	if (clamped.minX >= clamped.maxX || clamped.minY >= clamped.maxY) {
+		return GpuDetectStatus::NewMiss;
+	}
+
+	// Drain any active GPU work before updating captureTexture_ or reusing shared intermediate buffers.
+	const std::uint64_t pendingFence = (nextFenceValue_ > 1) ? (nextFenceValue_ - 1) : 0;
+	if (!WaitForFenceValue(pendingFence)) {
+		return GpuDetectStatus::NoNewFrame;
+	}
+
+	if (captureNewFrame) {
+		const bool captured = CaptureFrameToTexture();
+		if (!captured && capture_->latestFenceValue == 0) {
+			return GpuDetectStatus::NoNewFrame;
+		}
+	} else if (capture_->latestFenceValue == 0) {
+		return GpuDetectStatus::NoNewFrame;
+	}
+
+	if (!WaitForCapturedFrame()) {
+		return GpuDetectStatus::NoNewFrame;
+	}
+
+	if (!RecordAndSubmitScan(triggerFrame_, clamped, params)) {
+		return GpuDetectStatus::NoNewFrame;
+	}
+
+	if (!WaitForFenceValue(triggerFrame_.submittedFenceValue)) {
+		return GpuDetectStatus::NoNewFrame;
+	}
+
+	return TryConsumeResult(triggerFrame_, targetOut, false);
 }
 
 void GpuColorDetectorDx12::ResetTracking() noexcept {
@@ -1216,94 +1396,7 @@ GpuDetectStatus GpuColorDetectorDx12::DetectInternal(
 		return GpuDetectStatus::NoNewFrame;
 	}
 
-	if (FAILED(writeFrame.allocator->Reset())) {
-		return GpuDetectStatus::NoNewFrame;
-	}
-	if (FAILED(commandList_->Reset(writeFrame.allocator.Get(), nullptr))) {
-		return GpuDetectStatus::NoNewFrame;
-	}
-
-	ID3D12DescriptorHeap* heaps[] = { descriptorHeap_.Get() };
-	commandList_->SetDescriptorHeaps(1, heaps);
-	commandList_->SetComputeRootSignature(rootSignature_.Get());
-
-	Transition(commandList_.Get(), captureTexture_.Get(), captureTextureState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-	captureTextureState_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-
-	const std::uint32_t startGroupX = static_cast<std::uint32_t>(clamped.minX / 16);
-	const std::uint32_t startGroupY = static_cast<std::uint32_t>(clamped.minY / 16);
-	const std::uint32_t endGroupX = static_cast<std::uint32_t>((clamped.maxX + 15) / 16);
-	const std::uint32_t endGroupY = static_cast<std::uint32_t>((clamped.maxY + 15) / 16);
-	const std::uint32_t dispatchGroupsX = (std::max)(1u, endGroupX - startGroupX);
-	const std::uint32_t dispatchGroupsY = (std::max)(1u, endGroupY - startGroupY);
-
-	ScanConstants scan{};
-	scan.width = static_cast<std::uint32_t>(width_);
-	scan.height = static_cast<std::uint32_t>(height_);
-	scan.minX = static_cast<std::uint32_t>(clamped.minX);
-	scan.maxX = static_cast<std::uint32_t>(clamped.maxX);
-	scan.minY = static_cast<std::uint32_t>(clamped.minY);
-	scan.maxY = static_cast<std::uint32_t>(clamped.maxY);
-	scan.centerX = static_cast<std::uint32_t>(params.centerX);
-	scan.centerY = static_cast<std::uint32_t>(params.centerY);
-	scan.groupsX = static_cast<std::uint32_t>(groupsX_);
-	scan.wavesPerGroup = static_cast<std::uint32_t>(wavesPerGroup_);
-	scan.colorMode = static_cast<std::uint32_t>(params.colorMode);
-	scan.scoringMode = static_cast<std::uint32_t>(params.scoringMode);
-	scan.startGroupX = startGroupX;
-	scan.startGroupY = startGroupY;
-	scan.dispatchGroupsX = dispatchGroupsX;
-
-	writeFrame.centerX = params.centerX;
-	writeFrame.centerY = params.centerY;
-
-	commandList_->SetPipelineState(scanPso_.Get());
-	commandList_->SetComputeRoot32BitConstants(kRootParamConstants, 16, &scan, 0);
-	commandList_->SetComputeRootDescriptorTable(kRootParamSrvTable, GpuHandle(kSrvCaptureTexture));
-	commandList_->SetComputeRootDescriptorTable(kRootParamUavTable, GpuHandle(kUavWaveResults));
-	commandList_->Dispatch(dispatchGroupsX, dispatchGroupsY, 1);
-
-	D3D12_RESOURCE_BARRIER uavBarrier{};
-	uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-	uavBarrier.UAV.pResource = waveResultsBuffer_.Get();
-	commandList_->ResourceBarrier(1, &uavBarrier);
-
-	Transition(commandList_.Get(), waveResultsBuffer_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-
-	ReduceConstants reduce{};
-	reduce.candidateCount = dispatchGroupsX * dispatchGroupsY * static_cast<std::uint32_t>(wavesPerGroup_);
-	commandList_->SetPipelineState(reducePso_.Get());
-	commandList_->SetComputeRoot32BitConstants(kRootParamConstants, 4, &reduce, 0);
-	commandList_->SetComputeRootDescriptorTable(kRootParamSrvTable, GpuHandle(kSrvWaveResults));
-	commandList_->SetComputeRootDescriptorTable(kRootParamUavTable, GpuHandle(kUavStage2));
-	commandList_->Dispatch(1, 1, 1);
-
-	uavBarrier.UAV.pResource = stage2Buffer_.Get();
-	commandList_->ResourceBarrier(1, &uavBarrier);
-
-	Transition(commandList_.Get(), stage2Buffer_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-
-	FinalConstants finalConstants{};
-	finalConstants.stageCount = static_cast<std::uint32_t>(wavesPerGroup_);
-	commandList_->SetPipelineState(finalPso_.Get());
-	commandList_->SetComputeRoot32BitConstants(kRootParamConstants, 4, &finalConstants, 0);
-	commandList_->SetComputeRootDescriptorTable(kRootParamSrvTable, GpuHandle(kSrvStage2));
-	commandList_->SetComputeRootDescriptorTable(kRootParamUavTable, GpuHandle(kUavFinalResult));
-	commandList_->Dispatch(1, 1, 1);
-
-	uavBarrier.UAV.pResource = finalResultBuffer_.Get();
-	commandList_->ResourceBarrier(1, &uavBarrier);
-
-	Transition(commandList_.Get(), finalResultBuffer_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-	commandList_->CopyBufferRegion(writeFrame.readbackBuffer.Get(), 0, finalResultBuffer_.Get(), 0, sizeof(GroupResult));
-	Transition(commandList_.Get(), finalResultBuffer_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-
-	Transition(commandList_.Get(), waveResultsBuffer_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-	Transition(commandList_.Get(), stage2Buffer_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-	Transition(commandList_.Get(), captureTexture_.Get(), captureTextureState_, D3D12_RESOURCE_STATE_COMMON);
-	captureTextureState_ = D3D12_RESOURCE_STATE_COMMON;
-
-	if (!SubmitAndSignal(writeFrame)) {
+	if (!RecordAndSubmitScan(writeFrame, clamped, params)) {
 		return GpuDetectStatus::NoNewFrame;
 	}
 
@@ -1357,6 +1450,10 @@ GpuColorDetectorDx12::~GpuColorDetectorDx12() {
 			frame.readbackBuffer->Unmap(0, nullptr);
 			frame.mappedReadback = nullptr;
 		}
+	}
+	if (triggerFrame_.readbackBuffer != nullptr) {
+		triggerFrame_.readbackBuffer->Unmap(0, nullptr);
+		triggerFrame_.mappedReadback = nullptr;
 	}
 
 	CloseCaptureSharedHandles();

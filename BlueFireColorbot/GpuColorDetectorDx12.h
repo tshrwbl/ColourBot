@@ -27,6 +27,8 @@ public:
 	[[nodiscard]] bool IsReady() const noexcept;
 	bool Detect(const GpuDetectionParams& params, Vector2& targetOut);
 	GpuDetectStatus DetectFrame(const GpuDetectionParams& params, Vector2& targetOut);
+	GpuDetectStatus DetectInstant(const GpuDetectionParams& params, Vector2& targetOut, bool captureNewFrame = true);
+	[[nodiscard]] std::uint64_t CaptureSequence() const noexcept;
 	void ResetTracking() noexcept;
 
 private:
@@ -98,6 +100,8 @@ private:
 	void CloseFenceEvent() noexcept;
 	void CloseCaptureSharedHandles() noexcept;
 	bool SubmitAndSignal(FrameContext& frame);
+	bool WaitForFenceValue(std::uint64_t fenceValue);
+	bool RecordAndSubmitScan(FrameContext& frame, const ScanBounds& clamped, const GpuDetectionParams& params);
 	GpuDetectStatus DetectInternal(const GpuDetectionParams& params, Vector2& targetOut, bool deduplicateFrames);
 	GpuDetectStatus TryConsumeResult(const FrameContext& frame, Vector2& targetOut, bool deduplicateFrames);
 	[[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE CpuHandle(std::uint32_t descriptorIndex) const noexcept;
@@ -119,6 +123,7 @@ private:
 	std::uint32_t currentFrameIndex_{ 0 };
 	std::uint64_t nextFenceValue_{ 1 };
 	std::uint64_t lastConsumedFenceValue_{ 0 };
+	std::uint64_t captureSequence_{ 0 };
 
 	Microsoft::WRL::ComPtr<ID3D12Device> device_;
 	Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
@@ -142,6 +147,7 @@ private:
 	Microsoft::WRL::ComPtr<ID3D12Resource> finalResultBuffer_;
 
 	std::array<FrameContext, kFramesInFlight> frames_{};
+	FrameContext triggerFrame_{};
 
 	D3D12_RESOURCE_STATES captureTextureState_ = D3D12_RESOURCE_STATE_COMMON;
 	D3D12_RESOURCE_STATES waveResultsState_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;

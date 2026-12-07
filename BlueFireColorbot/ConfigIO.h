@@ -15,16 +15,18 @@ struct ConfigData {
 	int flickAimTime{};
 	int full360{};
 	int sortingCounter{};
+	int checkingRangeSingleTarget{ 20 };
 	int holdKey{};
 	bool isHold{};
-	bool invertHold{};
-	bool recoilControl{};
-	bool overloadManualInputs{};
 	bool humanizer{};
 	int bezierJitter{};
 	float fittsMultiplier{};
 	int bezierUpdateRate{ 15 };
 	TargetColor targetColor{TargetColor::Purple};
+	bool triggerBot{ false };
+	bool triggerBotOnly{ false };
+	int triggerHoldMs{ 20 };
+	int triggerSleepMs{ 100 };
 };
 
 bool LoadConfigFile(std::string_view filePath, ConfigData& data);

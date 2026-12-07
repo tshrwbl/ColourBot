@@ -7,8 +7,7 @@ flickAim=0
 flickAimTime=30
 full360=5143
 sortingCounter=15
-recoilControl=0
-overloadManualInputs=0
+checkingRangeSingleTarget=20
 humanizer=1
 bezierJitter=2
 fittsMultiplier=150
@@ -17,4 +16,3 @@ targetColor=0
 #All keycodes can be found at https://docs.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes
 holdKey=4
 isHold=1
-invertHold=0

@@ -108,20 +108,14 @@ bool LoadConfigFile(std::string_view filePath, ConfigData& data) {
 		else if (name == "sortingCounter") {
 			ParseInteger(value, data.sortingCounter);
 		}
+		else if (name == "checkingRangeSingleTarget") {
+			ParseInteger(value, data.checkingRangeSingleTarget);
+		}
 		else if (name == "holdKey") {
 			ParseInteger(value, data.holdKey);
 		}
 		else if (name == "isHold") {
 			ParseBool(value, data.isHold);
-		}
-		else if (name == "invertHold") {
-			ParseBool(value, data.invertHold);
-		}
-		else if (name == "recoilControl") {
-			ParseBool(value, data.recoilControl);
-		}
-		else if (name == "overloadManualInputs") {
-			ParseBool(value, data.overloadManualInputs);
 		}
 		else if (name == "humanizer") {
 			ParseBool(value, data.humanizer);
@@ -140,6 +134,18 @@ bool LoadConfigFile(std::string_view filePath, ConfigData& data) {
 			if (ParseInteger(value, intColor)) {
 				data.targetColor = static_cast<TargetColor>(intColor);
 			}
+		}
+		else if (name == "triggerBot") {
+			ParseBool(value, data.triggerBot);
+		}
+		else if (name == "triggerBotOnly") {
+			ParseBool(value, data.triggerBotOnly);
+		}
+		else if (name == "triggerHoldMs") {
+			ParseInteger(value, data.triggerHoldMs);
+		}
+		else if (name == "triggerSleepMs") {
+			ParseInteger(value, data.triggerSleepMs);
 		}
 	}
 
@@ -165,23 +171,25 @@ bool SaveConfigFile(std::string_view filePath, const ConfigData& data, int holdK
 	writeSetting("flickAimTime", data.flickAimTime);
 	writeSetting("full360", data.full360);
 	writeSetting("sortingCounter", data.sortingCounter);
-	writeSetting("recoilControl", static_cast<int>(data.recoilControl));
-	writeSetting("overloadManualInputs", static_cast<int>(data.overloadManualInputs));
+	writeSetting("checkingRangeSingleTarget", data.checkingRangeSingleTarget);
 	writeSetting("humanizer", static_cast<int>(data.humanizer));
 	writeSetting("bezierJitter", data.bezierJitter);
 	writeSetting("fittsMultiplier", data.fittsMultiplier);
 	writeSetting("bezierUpdateRate", data.bezierUpdateRate);
 	writeSetting("targetColor", static_cast<int>(data.targetColor));
+	writeSetting("triggerBot", static_cast<int>(data.triggerBot));
+	writeSetting("triggerBotOnly", static_cast<int>(data.triggerBotOnly));
+	writeSetting("triggerHoldMs", data.triggerHoldMs);
+	writeSetting("triggerSleepMs", data.triggerSleepMs);
 
 	configFile << "#All keycodes can be found at https://docs.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes\n";
-	if (holdKeyIndex > 0 && holdKeyIndex < holdKeyCount && holdKeyCodes != nullptr) {
+	if (holdKeyIndex >= 0 && holdKeyIndex < holdKeyCount && holdKeyCodes != nullptr) {
 		writeSetting("holdKey", holdKeyCodes[holdKeyIndex]);
 	}
 	else {
 		writeSetting("holdKey", data.holdKey);
 	}
 	writeSetting("isHold", static_cast<int>(data.isHold));
-	writeSetting("invertHold", static_cast<int>(data.invertHold));
 
 	return true;
 }
